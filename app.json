@@ -1,0 +1,111 @@
+{
+  "expo": {
+    "name": "MEDUSA OX",
+    "slug": "medusa-ox",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "dark",
+    "scheme": "medusa-ox",
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "ox.medusa.app",
+      "infoPlist": {
+        "NSFaceIDUsageDescription": "MEDUSA OX utilise Face ID pour déverrouiller votre coffre local.",
+        "NSMicrophoneUsageDescription": "MEDUSA OX utilise le micro pour les appels audio chiffrés avec anonymisation vocale.",
+        "LSApplicationQueriesSchemes": [
+          "orbot",
+          "orbot-auth"
+        ],
+        "UIBackgroundModes": [
+          "audio",
+          "voip"
+        ]
+      }
+    },
+    "android": {
+      "package": "ox.medusa.app",
+      "allowBackup": false,
+      "permissions": [
+        "android.permission.RECORD_AUDIO",
+        "android.permission.MODIFY_AUDIO_SETTINGS",
+        "android.permission.ACCESS_NETWORK_STATE",
+        "android.permission.CHANGE_NETWORK_STATE",
+        "android.permission.INTERNET"
+      ],
+      "adaptiveIcon": {
+        "backgroundColor": "#090A0F",
+        "foregroundImage": "./assets/android-icon-foreground.png",
+        "backgroundImage": "./assets/android-icon-background.png",
+        "monochromeImage": "./assets/android-icon-monochrome.png"
+      },
+      "predictiveBackGestureEnabled": false
+    },
+    "web": {
+      "favicon": "./assets/favicon.png"
+    },
+    "extra": {
+      "relayWsUrl": "ws://127.0.0.1:8787/ws",
+      "relayHttpUrl": "http://127.0.0.1:8787",
+      "turnUseOpenRelay": true,
+      "iceTransportPolicy": "all",
+      "turnUsername": "ox-dev",
+      "turnCredential": "ox-dev-secret",
+      "torOrbotVpn": false,
+      "torEnabled": false,
+      "torSocksHost": "127.0.0.1",
+      "torSocksPort": 9050
+    },
+    "plugins": [
+      [
+        "expo-dev-client",
+        {
+          "launchMode": "most-recent"
+        }
+      ],
+      [
+        "expo-sensors",
+        {
+          "motionPermission": "MEDUSA OX utilise les capteurs de mouvement pour masquer le contenu en cas de mouvement brusque."
+        }
+      ],
+      [
+        "expo-secure-store",
+        {
+          "configureAndroidBackup": false,
+          "faceIDPermission": "MEDUSA OX utilise Face ID pour déverrouiller votre coffre local."
+        }
+      ],
+      [
+        "expo-local-authentication",
+        {
+          "faceIDPermission": "MEDUSA OX utilise Face ID pour déverrouiller votre coffre local."
+        }
+      ],
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true,
+          "enableFTS": false
+        }
+      ],
+      [
+        "expo-camera",
+        {
+          "cameraPermission": "MEDUSA OX utilise la caméra pour scanner des QR et ajouter des médias au coffre local chiffré.",
+          "recordAudioAndroid": false
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "MEDUSA OX accède à vos photos uniquement pour les chiffrer dans le coffre local — rien n’est envoyé au serveur.",
+          "cameraPermission": "MEDUSA OX utilise la caméra pour ajouter des médias chiffrés au coffre local."
+        }
+      ],
+      "expo-iap",
+      "expo-font",
+      "expo-video"
+    ]
+  }
+}

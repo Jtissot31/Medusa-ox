@@ -25,6 +25,7 @@
 13. [Quick start](#quick-start)
 14. [Documentation](#documentation)
 15. [Project layout](#project-layout)
+16. [Analyse approfondie (audit code live)](#analyse-approfondie-audit-code-live)
 
 ---
 
@@ -56,7 +57,7 @@ You create an identity from a BIP-39 mnemonic. Messages go through a WebSocket r
 | **UI defenses** | Hold-to-reveal; FLAG_SECURE (native); optional shake-to-wipe. |
 | **PQ double ratchet** | Module + tests + encrypt/decrypt hooks. **Not** wired into `messaging.ts`. |
 
-In-app inventory (FR): **Protocoles** (`SecurityProtocolsScreen`). That screen can lag the code (it still describes the older SHA-256 pepper alias). This README follows the live modules.
+In-app inventory (FR): **Protocoles** (`SecurityProtocolsScreen`) and **Analyse approfondie** (`SecurityDeepAnalysisScreen`). Those screens now list the PQ Double Ratchet module as **présent / tests OK / non câblé**. This README mirrors the same analysis below.
 
 ---
 
@@ -125,21 +126,28 @@ Salt comes from `GET /alias/salt` (`OX_ALIAS_SERVER_SALT` on the relay, otherwis
 
 ## Double ratchet / PQ hybrid
 
-**Production DMs do not use this.** `src/network/messaging.ts` seals with `encryptDmPayload` / epoch keys. There is no import of `encryptPqRatchetDm` or `isPqRatchetEnvelope` on that path.
+**Production DMs do not use this.** `src/network/messaging.ts` seals with `encryptDmPayload` / epoch keys (`src/network/dmCrypto.ts`). There is **no** import of `encryptPqRatchetDm`, `decryptPqRatchetDm`, or `isPqRatchetEnvelope` on that path. Emergency wipe can zero ratchet state *if it existed*; the chat path does not create it.
+
+**Status:** module present · unit tests pass · **not used for live 1-1 DMs** (parallèle / non câblé). This is **not** Signal Protocol (no X3DH, no Signed PreKeys, no prekey bundles).
 
 What **does** exist:
 
 | Piece | Detail |
 |-------|--------|
 | Location | `src/crypto/pq-double-ratchet/` |
-| Hybrid | Ephemeral X25519 ECDH + **ML-KEM-768** (`@noble/post-quantum`) |
-| Body cipher | AES-GCM or XChaCha20-Poly1305 |
-| Wire | `pq-double-ratchet-v1` envelope (`session_init` / `message` with `n` / `pn` / skipped keys) |
-| Hooks | `encryptPqRatchetDm` / `decryptPqRatchetDm` / `isPqRatchetEnvelope` — parallel API, documented as not replacing Phase 3 dmCrypto |
-| Persistence | Ratchet state can be saved; emergency wipe zeros it if present |
-| Tests | `npm run test:pq-ratchet` |
+| Hybrid KEX | Ephemeral X25519 ECDH + **ML-KEM-768** encapsulation (`@noble/post-quantum`) |
+| Combiner | `Combined_Secret = HKDF-Extract(salt, SS_X25519 \|\| SS_ML-KEM768)` (`KDF.ts` `combineHybridSecrets`) |
+| Root / chains | `deriveRootAndChainKeys` then symmetric ratchet `ratchetChainKey` (MESSAGE / NEXT HKDF infos) |
+| Body cipher | AES-GCM **or** XChaCha20-Poly1305 |
+| Wire | `pq-double-ratchet-v1` — `session_init` then `message` with `n` / `pn` / hybrid header / body |
+| Skipped keys | Max 1000, TTL 7 days (`MAX_SKIPPED_MESSAGE_KEYS`, `SKIPPED_KEY_MAX_AGE_MS`) |
+| Hooks | `encryptPqRatchetDm` / `decryptPqRatchetDm` / `isPqRatchetEnvelope` — parallel API, documented as **not** replacing Phase 3 dmCrypto |
+| Persistence | SecureStore prefix `ox.pq.ratchet.v1.{conversationId}` ; `wipeState` |
+| Tests | `__tests__/pq-double-ratchet.test.ts` — `npm run test:pq-ratchet` |
 
 Until `messaging.ts` (or an equivalent send/ingest path) actually wraps/unwraps `pq-double-ratchet-v1`, shipped chats are still **ECDH root + epochs**, not a Double Ratchet and not PQ-hybrid.
+
+**If it were wired**, it would improve per-message PFS / post-compromise on the DM body. It would **not** fix: onion-in-one-process, HMAC alias limitations, mailbox subscribe-without-proof, plaintext moderation reports, ICE `all`, public Train wagon key, Tor absence, web/Expo Go storage, FLAG_SECURE vs a camera, malware / RAM dump. Groups would still be Sender Keys.
 
 ---
 
@@ -355,7 +363,8 @@ Without reachable ICE/TURN, signaling can succeed while media fails. Default pol
 | [`docs/SECURITY_HARDENING_BRIEF_FOR_AI.md`](docs/SECURITY_HARDENING_BRIEF_FOR_AI.md) | Threat model, inventory, gaps, hardening roadmap |
 | [`docs/DEV_CLIENT_ANDROID_S25.md`](docs/DEV_CLIENT_ANDROID_S25.md) | Android Studio / JAVA_HOME / Galaxy S25 Ultra |
 | [`modules/tor-proxy/README.md`](modules/tor-proxy/README.md) | Orbot / SOCKS (does **not** embed libtor) |
-| In-app **Protocoles** | Dual-mode inventory (`src/screens/SecurityProtocolsScreen.tsx`) — verify against this README if they disagree |
+| In-app **Protocoles** | Dual-mode inventory (`src/screens/SecurityProtocolsScreen.tsx`) |
+| In-app **Analyse approfondie** | Full threat analysis (`src/screens/SecurityDeepAnalysisScreen.tsx`) — mirrored in [§ Analyse approfondie](#analyse-approfondie-audit-code-live) |
 
 ---
 
@@ -373,11 +382,170 @@ src/services/security    Vault PIN, key rotation, emergency wipe
 src/services/media/      OXMEDIA hermetic pipeline
 src/services/database    SQLCipher vault + decoy seed
 src/storage/             SecureStore, SQLCipher
-src/screens/             Chat, vault, Protocoles, Alias (Mode fantôme)
+src/screens/             Chat, vault, Protocoles, Analyse approfondie, Alias (Mode fantôme)
 relay/                   Fastify WS relay + aliasRegistry
 modules/tor-proxy/       Orbot / SOCKS assist
 docs/                    Security brief + Android runbook
 ```
+
+---
+
+## Analyse approfondie (audit code live)
+
+> Miroir de l’écran in-app **Analyse approfondie** (`src/screens/SecurityDeepAnalysisScreen.tsx`), Profil → Protocoles, et `SecurityProtocolsScreen`. Date d’audit : **août 2026**. Règle : tout claim trace vers un fichier. **Ne pas** vendre Signal Protocol, X3DH, Double Ratchet live, Tor Browser, ou anonymat 100 %.
+
+Objectif = **maximiser le coût** pour un adversaire sous un modèle explicite — pas l’impossibilité d’interception.
+
+### Verdict en une phrase
+
+Les DM de production sont **Phase 3 dmCrypto** (X25519 ECDH → HKDF époques → AES-256-GCM). Un **Double Ratchet hybride PQ** (X25519 + ML-KEM-768) existe dans `src/crypto/pq-double-ratchet/`, les tests passent, **`messaging.ts` ne l’importe pas**. Statut : **module parallèle / non câblé**.
+
+### 1. Systèmes & protocoles (live)
+
+| Mécanisme | Technique | Statut honnête |
+|-----------|-----------|----------------|
+| BIP-39 → Argon2id → Ed25519 | 12 mots, Argon2id t=2 m=16 MiB, id `ox:`+SHA-256 | **Actif** — KDF volontairement « mobile-faible » |
+| **DM live** | X25519 ECDH → HKDF `MEDUSA-OX-DM-ROOT-v1` → époques → AES-256-GCM nonce 12 | **Actif** — `messaging.ts` → `dmCrypto.ts`. PFS **faible** (racine = f(identité, conversationId) ; ~64 époques gardées) |
+| **Double Ratchet hybride PQ** | `pq-double-ratchet-v1` · X25519 + ML-KEM-768 · combiner ci-dessous | **Parallèle** — code + tests · **pas** les DM 1-1 live |
+| Sender Keys | HMAC-SHA256 chain → AES-GCM, nonce déterministe | **Actif — groupes seulement**. Pas de skipped-key catch-up. Pas Signal. |
+| Oignon 3 hops | 3× (X25519 éphémère + HKDF ONION + AES-GCM) | **Actif** — unwrap **dans un seul process Fastify**. Seeds hop souvent `SHA-256("MEDUSA-OX-RELAY-…")` publics. **≠ Tor** |
+| Tor | Orbot / SOCKS 9050–9150 · `modules/tor-proxy` · pas de libtor | **Web : non supporté.** Expo Go : module absent. Natif : optionnel. RN WebSocket ≠ agent SOCKS |
+| Train & wagons | 2048 octets / ~500 ms, AES-GCM, dummy ou réel | **Actif** dès coffre ouvert. Uniformise les **tailles**, pas le timing. Clé wagon défaut = SHA-256 d’un label **public** |
+| Alias OX- | HMAC-SHA256(sel serveur, alias lowercase) | **Actif**. Sel **pas** par utilisateur (`GET /alias/salt`). Connaître l’alias recalcule l’index |
+| Mode fantôme | `PAUSED` ; client unsub mailbox | **Actif côté client**. `isAliasMailboxActive` **non** branché sur `onion_forward` → blobs encore enfilables |
+| Mailbox ami | Onion vers index HMAC ; accept = X25519 + racine DM | **Actif**. Subscribe par fingerprint **sans** preuve Ed25519 |
+| OXMEDIA:2 | Strip EXIF → chunks AES-GCM → clés dans le chat | **Actif** (+ legacy v1). Vidéo/DOCX best-effort (pas ffmpeg) |
+| SQLCipher / SecureStore / PIN | 3 slots opaques, principal / leurre / duress | **Natif prebuild**. Web/Expo Go : SQLCipher refusé. Web SecureStore = localStorage |
+| FLAG_SECURE / hold-to-reveal | Masques JS ~140 ms ; FLAG Android ; flou iOS | **Partiel**. Web stub. Caméra externe / OS rooté hors scope |
+| VoIP | Signalisation AES-GCM sous racine DM. ICE `all` par défaut | Expo Go : signalisation seule. Host/srflx **autorisés** → fuite IP possible. TURN optionnel, **pas** relay-only sauf config |
+
+### 2. Double Ratchet PQ — architecture vs chat live
+
+#### Chemin live (ce que tes DM font vraiment)
+
+```
+src/network/messaging.ts
+  → encryptDmForSend / decrypt
+  → encryptDmPayload / decryptDmPayload   (src/network/dmCrypto.ts)
+```
+
+Aucun import de `encryptPqRatchetDm`, `decryptPqRatchetDm`, `isPqRatchetEnvelope`. `EmergencyWipe` peut appeler `wipeState` **si** un état ratchet existait ; le composer n’en crée pas.
+
+#### Architecture du module (présent, hors send path)
+
+Fichiers : `KDF.ts`, `PQCryptoPrimitives.ts`, `DoubleRatchetEngine.ts`, `RatchetState.ts`, `PayloadSchema.ts`.
+
+1. KEX hybride éphémère : ECDH X25519 **et** encapsulation ML-KEM-768 vers la clé longue durée distante.
+2. Combiner :
+
+```
+Combined_Secret = HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768)
+```
+
+(`combineHybridSecrets` dans `KDF.ts`.)
+
+3. `deriveRootAndChainKeys` puis ratchet symétrique `ratchetChainKey` (infos `MEDUSA-OX-PQ-RATCHET-MSG-v1` / `NEXT-v1`).
+4. Wire `pq-double-ratchet-v1` : `session_init` puis `message { n, pn, header, body }`.
+5. Corps : AES-GCM **ou** XChaCha20-Poly1305.
+6. Skipped keys : max **1000**, TTL **7 jours**.
+7. Hooks d’intégration (volontairement parallèles à dmCrypto) : `encryptPqRatchetDm` / `decryptPqRatchetDm` / `isPqRatchetEnvelope`.
+8. Tests : `__tests__/pq-double-ratchet.test.ts` (Alice/Bob two-way, skipped keys, wipe, etc.).
+
+Ce n’est **pas** le Signal Protocol (pas de X3DH, pas de Signed PreKeys, pas de prekey bundle).
+
+#### Ce que le ratchet corrigerait (s’il était câblé)
+
+- PFS plus forte : un compromis d’une clé de message / chaîne ne rejoue pas tout l’historique.
+- Post-compromise partielle via DH ratchet + ML-KEM.
+- Messages hors-ordre (skipped keys).
+- Résistance quantique **sur le KEX hybride** (ML-KEM-768) — pas une magie contre les métadonnées relais.
+
+#### Ce que le ratchet ne corrige pas
+
+Oignon in-process, HMAC d’alias, seal = f(alias), subscribe mailbox sans preuve, reports plaintext, ICE `all`, Train clé publique, Tor absent, SQLCipher web/Go, FLAG_SECURE vs caméra, malware / RAM dump. Les **groupes** resteraient Sender Keys.
+
+Câbler = **breaking protocol** (enveloppes incompatibles avec dmCrypto). Roadmap : **P1.1**.
+
+### 3. Failles / angles d’attaque
+
+| # | Angle | Domaine | Détail code-backed |
+|---|--------|---------|-------------------|
+| 1 | Relais malice / oignon 1 process | Anonymat | `processOnionCircuit` unwrap 3 hops dans **un** Fastify. Seeds `SHA256("MEDUSA-OX-RELAY-{ENTRY\|MIDDLE\|EXIT}-v1")` publics |
+| 2 | Mailbox sans preuve | Anonymat | `subscribe` par fingerprint, pas de challenge Ed25519 → timing / volume observables |
+| 3 | PFS faible | Crypto | Racine DM re-dérivable si `x25519SecretKey` + `conversationId` connus. Keyring d’époques ≠ Double Ratchet |
+| 4 | HMAC alias | Anonymat | Sel de protocole, pas par user. Deviner `OX-XXX-XXX` recalcule l’index. Seal demandes ≈ `HKDF(SHA-256("seal:" + alias))` |
+| 5 | Ghost Mode incomplet | Relais | Client unsub OK ; relais n’ignore pas `onion_forward` vers un index PAUSED |
+| 6 | Train | Anonymat | Tailles uniformes ; timing corrélable ; clé wagon = hash d’un label public |
+| 7 | VoIP ICE `all` | Anonymat | host/srflx autorisés → fuite IP malgré signalisation AES-GCM |
+| 8 | SecureStore web | Local | localStorage, pas Keychain |
+| 9 | Pas SQLCipher web/Go | Local | Historique mémoire ; leurre / duress limités |
+| 10 | `ws://` | Relais | Contenu E2EE opaque ; métadonnées / MitM LAN |
+| 11 | Reports modération | Relais | `POST /moderation/report` stocke **`messageBody` en clair** |
+| 12 | QR / shoulder | UI | Invite = capability. Hold-to-reveal ≠ caméra externe |
+| 13 | Session ouverte | Local | UI lisible. RAM / cold boot hors portée Hermes |
+
+### 4. Solutions P0–P2
+
+#### P0 — haut ROI (semaines)
+
+| ID | Tâche | Gap |
+|----|-------|-----|
+| **P0.1** | Auth subscribe mailbox (Ed25519 sur nonce relais) | Observateur qui poll les fingerprints |
+| **P0.2** | Reports sans plaintext (hash / excerpt / ciphertext) | Opérateur lit `messageBody` |
+| **P0.3** | Seeds relais non déterministes + `wss` + pinning | Clés hop dérivables du repo + MitM `ws://` |
+| **P0.4** | Seal contact ≠ f(alias seul) — ECDH sous blind index | Alias connu ⇒ ouvrir les demandes |
+| **P0.5** | Honnêteté Expo Go + brancher `isAliasMailboxActive` sur `onion_forward` | Confusion Go/natif ; Ghost Mode trou relais |
+| **P0.6** | Aligner claims UI / `goldenRules.ts` sur `messaging.ts` | Ne pas vendre ratchet live / Enclave magique |
+
+#### P1 — mois
+
+| ID | Tâche | Notes |
+|----|-------|-------|
+| **P1.1** | **Câbler** le Double Ratchet PQ dans `messaging.ts` | Le module est déjà écrit. Breaking. Pas un faux X3DH |
+| **P1.2** | Ne plus archiver N époques (ou sceller l’historique) | Trade-off lecture offline |
+| **P1.3–4** | Argon2id plus fort natif ; entry≠middle≠exit multi-host | Toujours ≠ Tor |
+| **P1.5–7** | Tor/SOCKS réel ; `iceTransportPolicy: relay` ; TURN prod | RN WS ne parle pas SOCKS tout seul |
+| **P1.8** | Sender Keys : fenêtre skipped keys | Groupes seulement |
+
+#### P2 — long terme
+
+| ID | Tâche | Limite |
+|----|-------|--------|
+| **P2.1** | Évaluer lib Signal ou MLS | Gros rewrite — ne pas bricoler |
+| **P2.2** | Tor / Snowflake **optionnel** | Métadonnées app restent |
+| **P2.4** | Sealed sender / min. métadonnées | Design protocol |
+| **P2.6** | Isolate secrets hors JS | Limites Hermes |
+
+`npx expo prebuild && npx expo run:android|ios` achète SQLCipher, FLAG_SECURE, WebRTC média, Orbot **optionnel**. Ça n’achète **ni** Tor-grade, **ni** Signal Protocol, **ni** le câblage du ratchet PQ.
+
+### 5. Matrice forensic & espionnage
+
+| Attaque | Aujourd’hui (web / Expo Go) | Après durcissement / natif | Piste |
+|---------|----------------------------|----------------------------|-------|
+| Écoute Wi‑Fi (contenu) | **Protégé** (AES-GCM) | Protégé | wss pour les meta |
+| Relais curieux | **Partiel** (pas le plaintext E2EE ; meta + reports + unwrap in-process) | Partiel | P0.2, P0.1, sealed sender P2 |
+| Oignon 3 hops in-process | **Non couvert** | Partiel si multi-host P1.4 | ≠ Tor consensus |
+| Corrélation timing multi-AS | **Non couvert** | Non couvert | Tor optionnel P2 — jamais 100 % |
+| Alias OX- connu | **Partiel** (HMAC + seal) | P0.4 proposé | Sel par user insuffisant sans ECDH |
+| Disque verrouillé | **Non couvert** (pas SQLCipher) | **Partiel** (SQLCipher + SecureStore) | Prebuild obligatoire |
+| Forensics RAM / cold boot | **Non couvert** | Non couvert | Isolate secrets P2.6 |
+| Shoulder / capture OS | **Partiel** (hold-to-reveal) | Partiel + FLAG_SECURE | Caméra externe hors scope |
+| VoIP fuite IP | **Partiel** (ICE `all`) | relay-only + TURN | P1.7 |
+| MITM `ws://` | **Partiel** | wss + pinning P0.3 | Refuser `ws://` hors dev |
+| Mailbox metadata | **Non couvert** | Auth Ed25519 P0.1 | PoW P1.6 |
+| Compromis identité LT | **Non couvert** (racines re-dérivables) | Câbler ratchet P1.1 | Signal/MLS P2.1 si rewrite |
+| Coercition PIN | **Partiel** (sans SQLCipher) | Principal / leurre / duress | Shake natif |
+| Malware / root | **Non couvert** | Non couvert | Hors portée app |
+
+### 6. Modèle de menace (honnête)
+
+**Dans le scope :** observateur réseau passif, relais curieux **sans** clés user, extraction disque verrouillé (**natif**), shoulder surfing basique, coercition légère (PIN leurre / duress).
+
+**Hors scope :** labo mémoire, malware/root, adversaire Tor-grade, caméra externe, anonymat absolu.
+
+**Max réaliste :** E2EE contenu + (après durcissement) coffre SQLCipher, auth mailbox, reports sans clair, oignon multi-op, PFS via ratchet **câblé** — jamais « 100 % anonyme / ininterceptable ».
+
+Écran in-app : Profil → **Analyse approfondie**. Inventaire : Profil → expander **Protocoles** et **Protocoles de sécurité**. Brief IA : [`docs/SECURITY_HARDENING_BRIEF_FOR_AI.md`](docs/SECURITY_HARDENING_BRIEF_FOR_AI.md) (certaines lignes alias du brief peuvent encore citer l’ancien pepper SHA-256 ; le code live est HMAC-SHA256 comme ci-dessus).
 
 ---
 

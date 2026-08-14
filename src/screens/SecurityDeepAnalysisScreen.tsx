@@ -1,7 +1,6 @@
 /**
- * Analyse approfondie — systèmes / protocoles, failles anonymat+crypto,
- * solutions P0–P2, matrice forensic. Contenu aligné sur
- * docs/SECURITY_HARDENING_BRIEF_FOR_AI.md (pas de claims impossibles).
+ * Analyse approfondie — audit code live (août 2026).
+ * Honnêteté : Double Ratchet PQ = module parallèle, pas le chemin DM de production.
  */
 import { useState, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -17,6 +16,7 @@ import {
   KeyRound,
   Layers,
   Lock,
+  RefreshCw,
   Route,
   Search,
   ShieldCheck,
@@ -35,6 +35,7 @@ type Coverage = 'protege' | 'partiel' | 'non' | 'propose';
 type Priority = 'P0' | 'P1' | 'P2';
 
 const BRIEF_PATH = 'docs/SECURITY_HARDENING_BRIEF_FOR_AI.md';
+const README_ANCHOR = 'README.md → Analyse approfondie';
 
 const EVAL_MODES: { id: EvalMode; label: string }[] = [
   { id: 'current', label: 'Aujourd’hui' },
@@ -43,9 +44,9 @@ const EVAL_MODES: { id: EvalMode; label: string }[] = [
 
 const HERO_BY_MODE: Record<EvalMode, string> = {
   current:
-    'Analyse poussée, code-backed : ce que MEDUSA OX chiffre vraiment aujourd’hui (web / Expo Go), où l’anonymat et la crypto cassent, et ce qu’on ne peut pas promettre. Pas d’anonymat 100 %, pas d’interception impossible.',
+    'Audit code live : DMs = Phase 3 dmCrypto (X25519 ECDH → HKDF époques → AES-256-GCM). Le Double Ratchet hybride PQ (X25519 + ML-KEM-768) existe, tests OK, hors messaging.ts. Alias OX- HMAC-SHA256, Ghost Mode, oignon 3 hops dans un process Fastify, Train & wagons, OXMEDIA:2, hold-to-reveal. Pas Signal, pas Tor Browser, pas d’anonymat 100 %.',
   hardened:
-    'Même analyse sous le scénario « build natif prebuild + roadmap P0–P2 ». SQLCipher / FLAG_SECURE / multi-hop réel / ratchet améliorent le coût pour l’adversaire — pas Tor magique ni Signal Protocol inventé.',
+    'Même pile crypto après prebuild (SQLCipher, FLAG_SECURE, SecureStore HW, VoIP média, Orbot optionnel). Inchangé sans câblage : PQ ratchet hors chat, PFS faible, oignon ≠ Tor, HMAC d’alias, ICE « all », forensics / OS hostile hors scope.',
 };
 
 type ProtocolRow = {
@@ -66,52 +67,146 @@ const PROTOCOLS: ProtocolRow[] = [
     noteHardened: 'Actif — ↑ m/t Argon2 natif (P1) + seed SecureStore HW',
   },
   {
-    name: 'X25519 + AES-256-GCM (DM / médias)',
-    tech: 'ECDH → HKDF DM-ROOT · AES-GCM nonce 12 · OXMEDIA:2 chunks',
+    name: 'X25519 + AES-256-GCM (DM live)',
+    tech: 'ECDH → HKDF MEDUSA-OX-DM-ROOT-v1 · époques · AES-GCM nonce 12 · dmCrypto.ts',
     plain:
-      'Les messages et photos partent dans une boîte que seul ton ami peut ouvrir. Le relais voit un blob opaque.',
-    noteCurrent: 'E2EE réel — racine liée à l’identité (PFS faible)',
-    noteHardened: 'E2EE + ratchet / scellé historique (P1) pour post-compromise',
+      'Chemin production des messages privés : accord X25519, racine liée à l’identité + conversationId, clés d’époque, AES-256-GCM. messaging.ts appelle encryptDmPayload / decryptDmPayload — pas le ratchet PQ.',
+    noteCurrent: 'E2EE réel — PFS faible (époques gardées) · PQ non câblé',
+    noteHardened: 'Même dmCrypto — brancher le ratchet = P1.1 (breaking)',
+  },
+  {
+    name: 'Double Ratchet hybride PQ (module)',
+    tech: 'pq-double-ratchet-v1 · X25519 + ML-KEM-768 · hors messaging.ts',
+    plain:
+      'Module parallèle : combiner HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768), chaînes send/recv, skipped keys (max 1000, 7 j), AES-GCM ou XChaCha20, wipeState. Hooks encryptPqRatchetDm / decryptPqRatchetDm / isPqRatchetEnvelope. Tests __tests__/pq-double-ratchet.test.ts. Ce n’est pas X3DH + Double Ratchet Signal.',
+    noteCurrent: 'Parallèle — présent + tests · non utilisé pour les DM 1-1 live',
+    noteHardened: 'Toujours opt-in — prebuild ne le câble pas tout seul',
   },
   {
     name: 'Sender Keys (groupes)',
     tech: 'HMAC-SHA256 chain → message key · nonce déterministe',
     plain:
-      'Chaque membre a sa chaîne de clés. Style Signal Sender Keys, pas le Double Ratchet complet.',
-    noteCurrent: 'Actif — pas de catch-up skipped keys',
+      'Groupes QR seulement. Style Sender Keys, pas le Double Ratchet / pas Signal Protocol. Les DM n’utilisent pas cette chaîne. Pas de rattrapage skipped keys.',
+    noteCurrent: 'Actif — groupes · pas de catch-up',
     noteHardened: 'Fenêtre skipped keys bornée (P1.8)',
   },
   {
     name: 'Oignon 3 hops (WebSocket)',
-    tech: '3× (X25519 éphémère + HKDF ONION + AES-GCM) · ≠ Tor',
+    tech: '3× (X25519 éphémère + HKDF ONION + AES-GCM) · ox-entry/middle/exit · ≠ Tor',
     plain:
-      'Trois enveloppes sur le trajet. Ce n’est pas le réseau Tor : en dev, souvent un seul process qui unwrap tout.',
-    noteCurrent: 'Simulation / seeds déterministes publics',
+      'Trois enveloppes sur le trajet. En pratique le relais Fastify unwrap les 3 hops dans un seul process (processOnionCircuit). Seeds de hop souvent SHA-256("MEDUSA-OX-RELAY-…") publics. Ce n’est pas Tor.',
+    noteCurrent: 'Actif — simulation / souvent un seul process',
     noteHardened: 'Multi-host + clés non dérivables + wss (P0/P1) — toujours ≠ Tor',
   },
   {
-    name: 'Alias index aveugle',
-    tech: 'SHA-256(pepper ‖ alias) · pepper protocole public',
+    name: 'Tor (optionnel)',
+    tech: 'Orbot / SOCKS 9050-9150 · modules/tor-proxy · pas de libtor embarqué',
     plain:
-      'Le relais range les demandes sous un hash, pas le texte de l’alias. Si l’alias est deviné, l’index se recalcule.',
-    noteCurrent: 'Blind index OK · seal encore lié à l’alias',
+      'Web : non supporté. Expo Go : module natif absent. Natif : Orbot VPN ou sonde SOCKS. RN WebSocket ne parle pas SOCKS tout seul — sans VPN, trafic = relais LAN + oignon maison.',
+    noteCurrent: 'Web : non · Expo Go : non · natif : optionnel',
+    noteHardened: 'Orbot si vraiment lié — jamais « anonymat Tor-grade » par défaut',
+  },
+  {
+    name: 'Train & wagons',
+    tech: 'Métronome 500 ms · wagon 2048 o AES-GCM · ensureDecoyTrafficStarted',
+    plain:
+      'Dès le coffre ouvert, un train part toutes les 500 ms : vrai message ou bourrage. Uniformise les tailles. Clé wagon par défaut = SHA-256 d’un label public (partagée avec ce relais). N’empêche pas la corrélation de timing.',
+    noteCurrent: 'Actif — battements sur Profil',
+    noteHardened: 'Identique JS · Orbot n’est pas automatique',
+  },
+  {
+    name: 'Alias OX- / HMAC-SHA256',
+    tech: 'HMAC-SHA256(sel serveur, alias lowercase) · Ed25519 ownership · Ghost Mode',
+    plain:
+      'Le relais indexe une empreinte, jamais le texte OX-. Le sel n’est pas un secret par utilisateur (GET /alias/salt). Connaître l’alias permet de recalculer l’index. Le scellement des demandes est encore dérivé de l’alias.',
+    noteCurrent: 'Blind index HMAC OK · seal encore lié à l’alias',
     noteHardened: 'Seal ≠ f(alias seul) via ECDH publié (P0.4)',
   },
   {
-    name: 'SQLCipher + SecureStore + Vault PIN',
-    tech: 'useSQLCipher · Keychain/Keystore · PBKDF2 wrap 3 slots',
+    name: 'Mode fantôme (Ghost Mode)',
+    tech: 'Statut PAUSED · client unsub mailbox · isAliasMailboxActive non câblé au forward',
     plain:
-      'Coffre disque + secrets OS + PIN principal / leurre / contrainte — seulement quand le binaire le permet.',
+      'Coupe les nouvelles demandes côté UI (plus de subscribe alias). Ce n’est pas une disparition réseau : le WebSocket peut rester ouvert. Le relais n’ignore pas encore les livraisons oignon vers un index PAUSED — des blobs peuvent s’accumuler.',
+    noteCurrent: 'Actif côté client · trou relais (enqueue possible)',
+    noteHardened: 'Brancher isAliasMailboxActive sur onion_forward (P0)',
+  },
+  {
+    name: 'Demandes d’ami / mailbox aveugle',
+    tech: 'Onion → mailbox HMAC · subscribe fingerprint sans preuve Ed25519',
+    plain:
+      'La demande part vers une boîte HMAC, pas une IP. Acceptation = échange X25519 + racine DM. Subscribe mailbox sans signature : un tiers qui connaît l’empreinte peut observer timing / volume.',
+    noteCurrent: 'Actif — pending + handshake · subscribe non authentifié',
+    noteHardened: 'Auth subscribe Ed25519 (P0.1)',
+  },
+  {
+    name: 'OXMEDIA:2',
+    tech: 'Strip métadonnées · chunks AES-GCM · clés dans le chat E2EE',
+    plain:
+      'Photos : EXIF purgé, fichier chiffré à part, clés seulement dans le message. Vidéo / DOCX : best-effort, pas de ffmpeg. Legacy OXMEDIA:1 encore lu.',
+    noteCurrent: 'Actif — v2 (+ legacy v1)',
+    noteHardened: 'Même pipeline · vault média SQL possible en natif',
+  },
+  {
+    name: 'SQLCipher + SecureStore + Vault PIN',
+    tech: 'useSQLCipher · Keychain/Keystore · PBKDF2 wrap 3 slots opaques',
+    plain:
+      'Coffre disque + secrets OS + PIN principal / leurre / contrainte — seulement quand le binaire le permet. Web / Expo Go : SQLCipher refusé. PIN contrainte = purge. Shake-to-wipe optionnel (pas web).',
     noteCurrent: 'Web/Expo Go : SQLCipher refusé · web SecureStore=localStorage',
     noteHardened: 'Prebuild : SQLCipher + Keystore + leurre DB actifs',
   },
   {
-    name: 'Écran / hold-to-reveal / WebRTC',
-    tech: 'FLAG_SECURE · masques JS · signalisation AES-GCM + DTLS-SRTP',
+    name: 'FLAG_SECURE / hold-to-reveal',
+    tech: 'expo-screen-capture · masques JS ~140 ms · caméra externe hors scope',
     plain:
-      'Moins de captures OS « propres », messages masqués jusqu’à l’appui long, appels avec média chiffré côté stack.',
-    noteCurrent: 'Web stub · Expo Go VoIP média absent',
-    noteHardened: 'Natif : FLAG_SECURE + react-native-webrtc + TURN prod',
+      'Bulles masquées jusqu’à l’appui long. Natif : FLAG_SECURE Android, flou App Switcher iOS. Web : stub. Un OS rooté ou une caméra externe contourne tout ça.',
+    noteCurrent: 'Web stub · Expo Go partiel · masques JS actifs',
+    noteHardened: 'Natif : FLAG_SECURE + masques — toujours contournable',
+  },
+  {
+    name: 'VoIP (signalisation + ICE)',
+    tech: 'Signalisation AES-GCM sous racine DM · iceTransportPolicy: all par défaut',
+    plain:
+      'Le ring / SDP voyage chiffré. Média = WebRTC (natif / navigateur). Expo Go : signalisation seule. ICE par défaut autorise host/srflx (fuite IP possible) + TURN optionnel — ce n’est pas relay-only sauf config.',
+    noteCurrent: 'Expo Go : pas de média · ICE all · TURN extra',
+    noteHardened: 'react-native-webrtc + TURN prod · policy relay si tu la forces',
+  },
+];
+
+type RatchetRow = {
+  title: string;
+  body: string;
+  current: string;
+  hardened: string;
+};
+
+const RATCHET: RatchetRow[] = [
+  {
+    title: 'Chemin live (ce que tes DM font vraiment)',
+    body:
+      'src/network/messaging.ts → encryptDmForSend → encryptDmPayload (dmCrypto.ts). Racine = X25519 ECDH + HKDF MEDUSA-OX-DM-ROOT-v1. Époque = HKDF(root, epoch:N). Aucun import de encryptPqRatchetDm, decryptPqRatchetDm, isPqRatchetEnvelope. EmergencyWipe peut zéroïser un état ratchet s’il existait — le chat n’en crée pas.',
+    current: 'Statut : parallèle / non câblé',
+    hardened: 'Prebuild ne change rien — il faut brancher messaging.ts (P1.1)',
+  },
+  {
+    title: 'Architecture du module (s’il était branché)',
+    body:
+      'src/crypto/pq-double-ratchet/ : KEX hybride éphémère X25519 + encapsulation ML-KEM-768. Combiner : Combined_Secret = HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768). Puis deriveRootAndChainKeys → chaînes send/recv (HKDF MESSAGE / NEXT). Wire pq-double-ratchet-v1 : session_init puis message { n, pn, header, body }. Cipher AES-GCM ou XChaCha20-Poly1305.',
+    current: 'Code + 4 tests unitaires — pas d’envoi réseau',
+    hardened: 'Câbler = breaking protocol (enveloppes incompatibles dmCrypto)',
+  },
+  {
+    title: 'Ce que le ratchet corrigerait',
+    body:
+      'PFS plus forte : un compromis d’une clé de message / chaîne ne rejoue pas tout l’historique. Post-compromise security partielle via DH ratchet + ML-KEM. Skipped keys (max 1000, TTL 7 j) pour messages hors-ordre. wipeState pour purge locale. Résistance quantique sur le KEX hybride (ML-KEM-768) — pas une magie contre un relais qui voit les métadonnées.',
+    current: 'Aujourd’hui : racine re-dérivable si l’identité X25519 fuit',
+    hardened: 'Après câblage : P1.1 réel — toujours pas Signal X3DH',
+  },
+  {
+    title: 'Ce que le ratchet ne corrige pas',
+    body:
+      'Oignon in-process, HMAC d’alias, seal = f(alias), subscribe mailbox sans preuve, reports plaintext, ICE all, Train clé publique, Tor absent, SQLCipher web/Go, FLAG_SECURE vs caméra, malware / RAM dump. Ce n’est pas X3DH + Signed PreKeys. Les groupes restent Sender Keys.',
+    current: 'Ne pas vendre « on a Signal / Double Ratchet live »',
+    hardened: 'Même limite — un module câblé ≠ anonymat Tor-grade',
   },
 ];
 
@@ -125,74 +220,82 @@ type FlawRow = {
 
 const FLAWS: FlawRow[] = [
   {
-    title: 'Relais malice / mono-opérateur',
+    title: 'Relais malice / oignon dans un process',
     domain: 'Anonymat',
     body:
-      'Seeds SHA256("MEDUSA-OX-RELAY-…") publics + unwrap 3 hops in-process : un opérateur voit toute la route logique. Oignon cosmétique ≠ multi-AS Tor.',
-    current: 'Faible anonymat réseau en dev',
+      'Les 3 hops (entry / middle / exit) sont unwrap dans le même Fastify. Seeds SHA256("MEDUSA-OX-RELAY-…") publics : qui a le repo dérive les clés de hop. Oignon cosmétique ≠ multi-AS Tor.',
+    current: 'Faible anonymat réseau en dev / relais local',
     hardened: 'P0.3 + P1.4 multi-host — corrélation timing toujours possible',
   },
   {
     title: 'Métadonnées & mailbox sans preuve',
     domain: 'Anonymat',
     body:
-      'Subscribe par fingerprint sans preuve Ed25519 : un tiers peut observer timing / volume. Tailles, timing, fingerprints restent exposables.',
+      'Subscribe par fingerprint sans challenge Ed25519 : un tiers observe timing / volume. Tailles, fingerprints, destinataires restent exposables même avec E2EE.',
     current: 'Métadonnées ouvertes',
-    hardened: 'P0.1 auth subscribe + padding tailles (P1.5)',
+    hardened: 'P0.1 auth subscribe + padding (P1.5)',
   },
   {
     title: 'PFS faible / keyring d’époques',
     domain: 'Crypto',
     body:
-      'Racine DM = f(identité longue durée, conversationId). Compromis x25519 ⇒ re-dérivation. Les ~64 époques gardées localement ≠ Double Ratchet.',
+      'Racine DM = f(identité longue durée, conversationId). Compromis x25519 ⇒ re-dérivation. ~64 époques gardées localement pour relire l’historique. ≠ Double Ratchet. Le module PQ existe mais n’est pas sur ce chemin.',
     current: 'Rotation ≠ forward secrecy forte',
-    hardened: 'P1.1 ratchet + P1.2 ne plus garder N époques indéfiniment',
+    hardened: 'P1.1 câbler ratchet + P1.2 ne plus garder N époques',
+  },
+  {
+    title: 'HMAC d’alias : sel de protocole, pas par user',
+    domain: 'Anonymat',
+    body:
+      'HMAC-SHA256(key = salt relais, message = alias). Le salt est servi à tout le monde. Deviner OX-XXX-XXX recalcule l’index. Le scellement des demandes = HKDF(SHA-256("seal:" + alias)) — même connaissance ouvre souvent le paquet.',
+    current: 'Blind index ≠ secret d’alias',
+    hardened: 'P0.4 seal via ECDH publié sous l’index',
+  },
+  {
+    title: 'Ghost Mode incomplet côté relais',
+    domain: 'Relais',
+    body:
+      'PAUSED désabonne le client. isAliasMailboxActive n’est pas branché sur onion_forward : les blobs peuvent encore s’enfiler dans la mailbox in-memory.',
+    current: 'UI pause ≠ drop relais',
+    hardened: 'Refuser / drop livraisons vers index PAUSED',
+  },
+  {
+    title: 'Train & wagons : clé partagée + timing',
+    domain: 'Anonymat',
+    body:
+      'Wagons 2048 o / 500 ms uniformisent la taille. Clé AES par défaut = SHA-256(label public). Un observateur global corréle encore le rythme. ≠ Tor.',
+    current: 'Obfuscation de taille seulement',
+    hardened: 'ECDH wagon (non implémenté) + Tor optionnel P2',
+  },
+  {
+    title: 'VoIP ICE « all »',
+    domain: 'Anonymat',
+    body:
+      'iceTransportPolicy par défaut = all (host / srflx autorisés). Fuite d’IP locale / reflexive possible même si la signalisation est AES-GCM. TURN relay-only seulement si tu le configures.',
+    current: 'Signalisation E2EE · média peut fuiter l’IP',
+    hardened: 'Policy relay + TURN prod (P1.7)',
   },
   {
     title: 'SecureStore web = localStorage',
     domain: 'Local',
     body:
-      'Sur web, les « secrets » ne sont pas Keychain. XSS / extractions navigateur = lecture directe.',
+      'Sur web, les « secrets » ne sont pas Keychain. XSS / extraction navigateur = lecture directe.',
     current: 'Web : non HW',
     hardened: 'Cible principale = build natif ; web reste dégradé',
   },
   {
-    title: 'Pas de SQLCipher sur Expo Go',
+    title: 'Pas de SQLCipher sur Expo Go / web',
     domain: 'Local',
     body:
-      'Constants.appOwnership === expo → open SQLCipher refusé. Historique en Maps mémoire — pas un coffre disque.',
+      'Constants.appOwnership === expo → open SQLCipher refusé. Historique en Maps mémoire. Leurre / duress PIN limités sans seconde base.',
     current: 'Indisponible',
     hardened: 'expo prebuild + run:* obligatoire',
-  },
-  {
-    title: 'Oignon ≠ Tor',
-    domain: 'Anonymat',
-    body:
-      'Pas de directory consensus, pas d’obfs4, pas de multi-relais indépendants par défaut. Ne pas vendre « anonymat Tor ».',
-    current: 'Maison 3 hops',
-    hardened: 'Option Tor/Snowflake = P2 long terme seulement',
-  },
-  {
-    title: 'QR / clipboard / shoulder surfing',
-    domain: 'UI',
-    body:
-      'QR invite = capability (token + clés). Logs, screenshots, regard par-dessus l’épaule. Hold-to-reveal aide ; caméra externe non.',
-    current: 'Partiel (masques JS)',
-    hardened: 'Partiel + FLAG_SECURE — caméra externe hors scope',
-  },
-  {
-    title: 'Appareil déverrouillé + session ouverte',
-    domain: 'Local',
-    body:
-      'UI lisible. Biométrie / lock d’app aident avant, pas après. Forensics mémoire (RAM, cold boot) hors portée JS.',
-    current: 'Non couvert',
-    hardened: 'Non couvert — wipe natif / isolate secrets = P2',
   },
   {
     title: 'MITM transport (ws://)',
     domain: 'Relais',
     body:
-      'Contenu E2EE opaque, mais métadonnées et active MitM sur LAN hostile si pas wss + pinning.',
+      'Contenu E2EE opaque, mais métadonnées et MitM actif sur LAN hostile si pas wss + pinning.',
     current: 'ws:// fréquent en dev',
     hardened: 'P0.3 wss + pinning prod',
   },
@@ -200,9 +303,25 @@ const FLAWS: FlawRow[] = [
     title: 'Reports modération plaintext',
     domain: 'Relais',
     body:
-      '`messageBody` clair sur /moderation/report contredit « le serveur ne voit jamais le texte » pour ce chemin.',
+      '`messageBody` clair sur POST /moderation/report : le relais lit le texte sur ce chemin, contrairement au modèle « serveur ne voit jamais le message ».',
     current: 'Fuite contenu via report',
     hardened: 'P0.2 reports chiffrés / redactés',
+  },
+  {
+    title: 'QR / clipboard / shoulder surfing',
+    domain: 'UI',
+    body:
+      'QR invite = capability (token + clés). Hold-to-reveal aide ; caméra externe et screenshot OS rooté non.',
+    current: 'Partiel (masques JS)',
+    hardened: 'Partiel + FLAG_SECURE — caméra externe hors scope',
+  },
+  {
+    title: 'Appareil déverrouillé + session ouverte',
+    domain: 'Local',
+    body:
+      'UI lisible. Biométrie aide avant, pas après. Forensics mémoire (RAM, cold boot) hors portée JS / Hermes.',
+    current: 'Non couvert',
+    hardened: 'Non couvert — isolate secrets = P2',
   },
 ];
 
@@ -255,19 +374,37 @@ const SOLUTIONS: SolutionRow[] = [
   {
     id: 'P0.5',
     priority: 'P0',
-    title: 'Honnêteté Expo Go',
-    gap: 'User confond Go et natif « coffre »',
+    title: 'Honnêteté Expo Go + Ghost Mode relais',
+    gap: 'User confond Go et natif ; PAUSED n’arrête pas onion_forward',
     action:
-      'Bannière / soft-block features vault ; CTA prebuild (déjà partiel dans Protocoles).',
+      'Bannière vault ; CTA prebuild. Brancher isAliasMailboxActive sur la livraison oignon.',
     needsNative: true,
+  },
+  {
+    id: 'P0.6',
+    priority: 'P0',
+    title: 'Aligner goldenRules / claims UI',
+    gap: 'Docs ou strings qui sur-vendent Enclave / Signal / ratchet live',
+    action:
+      'Source de vérité = messaging.ts + dmCrypto. Le module PQ se liste comme parallèle.',
+    needsNative: false,
   },
   {
     id: 'P1.1',
     priority: 'P1',
-    title: 'Ratchet DM',
-    gap: 'PFS faible post-compromise',
+    title: 'Câbler le Double Ratchet PQ aux DM',
+    gap: 'PFS faible post-compromise ; module déjà écrit',
     action:
-      'Éphémères per-message ou chain ratchet — breaking protocol ; pas un faux Double Ratchet.',
+      'messaging.ts : enveloppe pq-double-ratchet-v1 via encryptPqRatchetDm / decryptPqRatchetDm. Breaking. Pas un faux X3DH Signal.',
+    needsNative: false,
+  },
+  {
+    id: 'P1.2',
+    priority: 'P1',
+    title: 'Ne plus archiver N époques',
+    gap: 'Keyring local ≈ historique déchiffrable',
+    action:
+      'Sceller l’historique sous une clé distincte, ou borner / expirer les époques (trade-off lecture offline).',
     needsNative: false,
   },
   {
@@ -276,16 +413,16 @@ const SOLUTIONS: SolutionRow[] = [
     title: 'Argon2↑ + multi-hop réel',
     gap: 'Brute-force mnemonic + oignon cosmétique',
     action:
-      'Argon2id plus fort natif ; entry≠middle≠exit multi-host, directory authentifié. Tor (Orbot/libtor) reste optionnel — « Tor 3-hop when available », fallback LAN documenté.',
+      'Argon2id plus fort natif ; entry≠middle≠exit multi-host, directory authentifié. Toujours ≠ Tor.',
     needsNative: true,
   },
   {
-    id: 'P1.5',
+    id: 'P1.5–7',
     priority: 'P1',
-    title: 'Tor native + SOCKS WS',
-    gap: 'RN WebSocket ≠ SOCKS ; pas de libtor dans ce build',
+    title: 'Tor/SOCKS + ICE relay + TURN prod',
+    gap: 'RN WS ≠ SOCKS ; ICE all fuit l’IP ; TURN démo',
     action:
-      'Lier modules/tor-proxy (Orbot + probe SOCKS) ou VPN transparent ; TcpSocket+SOCKS pour tunnel WS. Train & wagons (2048 o) déjà côté client/relais.',
+      'Orbot VPN ou tunnel SOCKS ; iceTransportPolicy: relay ; remplacer credentials TURN.',
     needsNative: true,
   },
   {
@@ -294,7 +431,7 @@ const SOLUTIONS: SolutionRow[] = [
     title: 'Signal Protocol / Tor optionnel',
     gap: 'Pas de X3DH·DR ; pas Tor-grade',
     action:
-      'Évaluer lib Signal ou MLS ; Tor/Snowflake en option. Gros rewrite — ne pas bricoler. Couche TorProxy + Train déjà amorcée.',
+      'Évaluer lib Signal ou MLS (gros rewrite). Tor/Snowflake en option. Ne pas bricoler un faux Signal autour du module actuel.',
     needsNative: true,
   },
 ];
@@ -312,7 +449,7 @@ const MATRIX: MatrixRow[] = [
   {
     attack: 'Écoute Wi‑Fi / opérateur (contenu)',
     current: 'protege',
-    currentDetail: 'AES-GCM + oignon opaque',
+    currentDetail: 'AES-GCM + oignon opaque (si stack OK)',
     hardened: 'protege',
     hardenedDetail: 'Identique E2EE',
     proposed: 'Maintenir ; wss pour métadonnées',
@@ -320,18 +457,34 @@ const MATRIX: MatrixRow[] = [
   {
     attack: 'Opérateur relais « curieux »',
     current: 'partiel',
-    currentDetail: 'Pas plaintext E2EE ; meta + reports clair',
+    currentDetail: 'Pas plaintext E2EE ; meta + reports clair + unwrap in-process',
     hardened: 'partiel',
-    hardenedDetail: 'P0.2 + auth mailbox',
+    hardenedDetail: 'P0.2 + auth mailbox — oignon toujours mono-op sans P1.4',
     proposed: 'Sealed sender (P2.4)',
+  },
+  {
+    attack: 'Oignon 3 hops in-process',
+    current: 'non',
+    currentDetail: 'Un Fastify voit toute la route logique',
+    hardened: 'partiel',
+    hardenedDetail: 'Multi-host P1.4 si déployé',
+    proposed: 'Jamais égal à Tor consensus',
   },
   {
     attack: 'Corrélation timing multi-AS',
     current: 'non',
-    currentDetail: 'Oignon ≠ Tor',
+    currentDetail: 'Oignon ≠ Tor · train = tailles seulement',
     hardened: 'non',
     hardenedDetail: 'Multi-hop aide peu vs AS mondial',
     proposed: 'Tor optionnel P2 — jamais « 100 % »',
+  },
+  {
+    attack: 'Alias OX- connu / deviné',
+    current: 'partiel',
+    currentDetail: 'HMAC recalculable + seal souvent ouvrable',
+    hardened: 'propose',
+    hardenedDetail: 'P0.4 ECDH sous blind index',
+    proposed: 'Sel par user ne suffit pas sans seal ECDH',
   },
   {
     attack: 'Extraction disque (appareil verrouillé)',
@@ -344,7 +497,7 @@ const MATRIX: MatrixRow[] = [
   {
     attack: 'Forensics mémoire / cold boot',
     current: 'non',
-    currentDetail: 'Clés en RAM JS',
+    currentDetail: 'Clés en RAM JS · wipeBytes best-effort',
     hardened: 'non',
     hardenedDetail: 'Hermes ≠ mlock',
     proposed: 'Isolate secrets natif P2.6',
@@ -356,6 +509,14 @@ const MATRIX: MatrixRow[] = [
     hardened: 'partiel',
     hardenedDetail: 'FLAG_SECURE + flou switcher',
     proposed: 'Caméra externe hors scope',
+  },
+  {
+    attack: 'VoIP fuite IP (ICE)',
+    current: 'partiel',
+    currentDetail: 'Policy all · host/srflx possibles',
+    hardened: 'propose',
+    hardenedDetail: 'relay-only + TURN prod',
+    proposed: 'P1.7',
   },
   {
     attack: 'QR / invite capability leak',
@@ -384,18 +545,10 @@ const MATRIX: MatrixRow[] = [
   {
     attack: 'Compromis identité longue durée',
     current: 'non',
-    currentDetail: 'Racines DM re-dérivables',
+    currentDetail: 'Racines DM re-dérivables · ratchet hors chat',
     hardened: 'propose',
-    hardenedDetail: 'Ratchet P1.1',
-    proposed: 'Signal/MLS P2.1 si rewrite',
-  },
-  {
-    attack: 'Malware / root / OS hostile',
-    current: 'non',
-    currentDetail: 'Hors portée app',
-    hardened: 'non',
-    hardenedDetail: 'Inchangé',
-    proposed: 'Attestation P2.5 (contournable)',
+    hardenedDetail: 'Câbler PQ Double Ratchet P1.1',
+    proposed: 'Signal/MLS P2.1 si rewrite complet',
   },
   {
     attack: 'Coercition légère (PIN)',
@@ -404,6 +557,14 @@ const MATRIX: MatrixRow[] = [
     hardened: 'partiel',
     hardenedDetail: 'Principal / leurre / duress',
     proposed: 'UX duress + shake natif',
+  },
+  {
+    attack: 'Malware / root / OS hostile',
+    current: 'non',
+    currentDetail: 'Hors portée app',
+    hardened: 'non',
+    hardenedDetail: 'Inchangé',
+    proposed: 'Attestation P2.5 (contournable)',
   },
 ];
 
@@ -441,6 +602,7 @@ export function SecurityDeepAnalysisScreen({
   const [mode, setMode] = useState<EvalMode>('current');
   const [open, setOpen] = useState({
     protocols: true,
+    ratchet: true,
     flaws: true,
     solutions: false,
     matrix: false,
@@ -485,7 +647,8 @@ export function SecurityDeepAnalysisScreen({
             </OxText>
           </View>
           <OxText variant="caption" muted>
-            Brief pour handoff IA — claims = chemins de fichiers, pas marketing.
+            Même contenu détaillé dans {README_ANCHOR}. Claims = chemins de fichiers,
+            pas marketing.
           </OxText>
         </OxCard>
 
@@ -518,7 +681,7 @@ export function SecurityDeepAnalysisScreen({
         <Collapsible
           icon={Layers}
           title="1 · Systèmes & protocoles"
-          subtitle="Réels uniquement — technique + langage simple"
+          subtitle="Réels uniquement — live vs module parallèle"
           open={open.protocols}
           onToggle={() => toggle('protocols')}
         >
@@ -542,9 +705,32 @@ export function SecurityDeepAnalysisScreen({
         </Collapsible>
 
         <Collapsible
+          icon={RefreshCw}
+          title="2 · Double Ratchet PQ"
+          subtitle="Architecture du module vs DM live (dmCrypto)"
+          open={open.ratchet}
+          onToggle={() => toggle('ratchet')}
+        >
+          {RATCHET.map((r, i) => (
+            <View
+              key={r.title}
+              style={[styles.itemBlock, i > 0 && styles.divider]}
+            >
+              <OxText variant="label">{r.title}</OxText>
+              <OxText variant="caption" muted>
+                {r.body}
+              </OxText>
+              <OxText variant="caption" style={styles.etatLine}>
+                {mode === 'current' ? r.current : r.hardened}
+              </OxText>
+            </View>
+          ))}
+        </Collapsible>
+
+        <Collapsible
           icon={TriangleAlert}
-          title="2 · Failles / angles d’attaque"
-          subtitle="Anonymat + crypto — angles réalistes"
+          title="3 · Failles / angles d’attaque"
+          subtitle="Anonymat + crypto — angles réalistes, code-backed"
           open={open.flaws}
           onToggle={() => toggle('flaws')}
         >
@@ -575,8 +761,8 @@ export function SecurityDeepAnalysisScreen({
 
         <Collapsible
           icon={KeyRound}
-          title="3 · Solutions concrètes"
-          subtitle="Par gap majeur — P0 / P1 / P2 + prebuild si besoin"
+          title="4 · Solutions concrètes"
+          subtitle="P0 / P1 / P2 — le ratchet PQ est déjà écrit, pas branché"
           open={open.solutions}
           onToggle={() => toggle('solutions')}
         >
@@ -622,14 +808,14 @@ export function SecurityDeepAnalysisScreen({
           <View style={[styles.itemBlock, styles.divider]}>
             <OxText variant="caption" muted>
               Commandes natif : npx expo prebuild && npx expo run:android|ios —
-              n’achète ni Tor, ni Signal Protocol, ni immunité malware.
+              n’achète ni Tor, ni Signal Protocol, ni le câblage du ratchet PQ.
             </OxText>
           </View>
         </Collapsible>
 
         <Collapsible
           icon={ShieldCheck}
-          title="4 · Forensic & espionnage"
+          title="5 · Forensic & espionnage"
           subtitle="Matrice : Protégé / Partiel / Non couvert / Solution proposée"
           open={open.matrix}
           onToggle={() => toggle('matrix')}
@@ -676,7 +862,7 @@ export function SecurityDeepAnalysisScreen({
             <OxText variant="caption" muted style={styles.flex1}>
               Dans le scope : observateur réseau passif, relais curieux sans clés
               user, extraction disque verrouillé (natif), shoulder surfing basique,
-              coercition légère (PIN leurre).
+              coercition légère (PIN leurre / duress).
             </OxText>
           </View>
           <View style={[styles.limitRow, styles.divider]}>
@@ -691,14 +877,14 @@ export function SecurityDeepAnalysisScreen({
             <Lock size={16} strokeWidth={2} color={colors.primary} />
             <OxText variant="caption" muted style={styles.flex1}>
               Max réaliste : E2EE contenu + (après durcissement) coffre SQLCipher,
-              auth mailbox, reports sans clair, oignon multi-op, PFS renforcée —
-              jamais « 100 % anonyme / ininterceptable ».
+              auth mailbox, reports sans clair, oignon multi-op, PFS via ratchet
+              câblé — jamais « 100 % anonyme / ininterceptable ».
             </OxText>
           </View>
           <View style={[styles.limitRow, styles.divider]}>
             <Route size={16} strokeWidth={2} color={colors.textMuted} />
             <OxText variant="mono" style={[styles.briefPath, styles.flex1]}>
-              Source : {BRIEF_PATH}
+              Source : {BRIEF_PATH} · miroir README
             </OxText>
           </View>
         </OxCard>

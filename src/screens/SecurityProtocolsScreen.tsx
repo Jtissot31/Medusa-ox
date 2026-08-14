@@ -1,10 +1,10 @@
 /**
- * Protocoles de sécurité — inventaire honnête des mécanismes réellement utilisés
- * par MEDUSA OX (pas Signal Protocol, pas Tor Browser).
+ * Protocoles de sécurité — inventaire honnête des mécanismes réellement câblés
+ * dans MEDUSA OX (pas Signal Protocol, pas Tor Browser, pas de ratchet PQ live).
  *
  * Deux lectures parallèles :
- * - Aujourd’hui (web / Expo Go) — limites actuelles
- * - Build natif (prebuild) — ce qui devient pleinement actif
+ * - Aujourd’hui (web / Expo Go) — ce que l’app fait vraiment
+ * - Build natif (prebuild) — seulement ce que le binaire change (stockage, écran, VoIP)
  */
 import { useEffect, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
@@ -17,14 +17,18 @@ import {
   ChevronLeft,
   Database,
   Eye,
+  EyeOff,
   Globe,
+  Inbox,
   KeyRound,
   Layers,
   Lock,
+  RefreshCw,
   Route,
   Shield,
   ShieldCheck,
   TriangleAlert,
+  Users,
   type LucideIcon,
 } from '../components/icons/lucide';
 import { OxCard, OxScreen, OxText } from '../components/ui';
@@ -71,27 +75,27 @@ const EVAL_MODES: { id: EvalMode; label: string }[] = [
 const CHILD_STEPS: { n: string; title: string; body: string }[] = [
   {
     n: '1',
-    title: 'Tu ranges ton message dans une boîte',
+    title: 'Tu as un alias OX-, pas ton vrai nom',
     body:
-      'Avant d’envoyer, l’app met ton texte (ou ta photo) dans une boîte verrouillée avec AES-256-GCM. Seule la bonne clé peut l’ouvrir. Même le serveur ne voit pas le contenu — seulement un paquet opaque.',
+      'Ton identifiant public ressemble à OX-849-204. L’app n’envoie jamais ce texte au relais : seulement une empreinte HMAC-SHA256 (boîte aux lettres aveugle). Mode fantôme = plus de nouvelles demandes, sans supprimer l’alias.',
   },
   {
     n: '2',
-    title: 'Tu emballes la boîte dans 3 enveloppes',
+    title: 'Tu ranges le message dans une boîte',
     body:
-      'Comme un colis secret : enveloppe entrée → milieu → sortie. Chaque relais n’ouvre qu’une enveloppe (oignon WebSocket 3 sauts). Un relais ne voit ni le message clair, ni toute la route.',
+      'Texte ou photo : AES-256-GCM avant l’envoi. Les photos passent par OXMEDIA:2 (clés dans le chat, fichier chiffré à part). Le relais voit un paquet opaque, pas le contenu.',
   },
   {
     n: '3',
-    title: 'Les relais passent le colis',
+    title: 'Trois enveloppes, puis un train de wagons',
     body:
-      'Le premier relais enlève la 1ʳᵉ couche et envoie au suivant. Le dernier dépose le colis dans la boîte aux lettres de ton ami (souvent via un alias « aveugle », sans le vrai pseudo).',
+      'Comme un colis : entrée → milieu → sortie (oignon WebSocket maison, pas Tor). Toutes les 500 ms un wagon de 2048 octets part — vrai message ou bourrage aléatoire — pour que les paquets se ressemblent.',
   },
   {
     n: '4',
     title: 'Ton ami ouvre avec sa clé',
     body:
-      'Sur son téléphone, la clé partagée (X25519 / Sender Keys) ouvre AES-GCM. Le texte apparaît chez lui. Chez toi, le message peut rester masqué jusqu’à un appui long (hold-to-reveal).',
+      'En message privé : secret X25519 + AES-GCM (chemin live). En groupe : Sender Keys. Un Double Ratchet hybride PQ existe dans le code, mais tes messages ne l’utilisent pas encore. Chez toi, le texte peut rester masqué jusqu’à un appui long. Ce n’est pas le protocole Signal.',
   },
 ];
 
@@ -101,40 +105,81 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: BadgeCheck,
     current: {
       plain:
-        'Ta carte d’identité crypto. Une phrase BIP-39 + Argon2id donnent une graine Ed25519. L’id réseau est ox: + empreinte SHA-256 de la clé publique. Sert aussi à signer des jetons QR ponctuels.',
+        'Carte d’identité crypto : BIP-39 → Argon2id → graine Ed25519. L’id réseau est ox: + SHA-256 de la clé publique. Signe aussi les preuves d’alias OX- et les jetons QR.',
       etat: 'Actif — identité longue durée',
     },
     native: {
       plain:
-        'Identique : BIP-39 → Argon2id → seed Ed25519. Sur natif, la graine vit dans SecureStore (Keychain / Keystore), pas localStorage.',
+        'Même dérivation. La graine vit dans SecureStore (Keychain / Keystore), pas dans localStorage.',
       etat: 'Actif — seed en SecureStore HW',
     },
   },
   {
-    name: 'X25519 ECDH',
-    icon: KeyRound,
+    name: 'Alias OX- / empreinte aveugle',
+    icon: Eye,
     current: {
       plain:
-        'Deux téléphones se mettent d’accord sur un secret partagé sans l’écrire en clair. Sert aux clés DM, au scellement des Sender Keys, et aux couches oignon.',
-      etat: 'Actif — échanges DM / groupes / oignon',
+        'Identifiant public OX-XXX-XXX (ou custom). Le relais indexe HMAC-SHA256(alias, sel serveur) — jamais le texte. Preuve d’appartenance Ed25519. Mode fantôme (PAUSED) coupe les demandes sans effacer l’alias. Le scellement des demandes reste dérivé de l’alias : le connaître permet souvent de les ouvrir.',
+      etat: 'Actif — HMAC-SHA256 + Ghost Mode',
     },
     native: {
       plain:
-        'Identique côté protocole. La racine DM reste dérivée de l’identité longue durée + conversationId — pas un Double Ratchet.',
-      etat: 'Actif — même modèle de clés',
+        'Même HMAC et mêmes preuves. Le profil alias est en SecureStore. Natif ne change ni le sel, ni le scellement lié à l’alias.',
+      etat: 'Actif — même HMAC, profil en SecureStore',
+    },
+  },
+  {
+    name: 'Mode fantôme (Ghost Mode)',
+    icon: EyeOff,
+    current: {
+      plain:
+        'Pause ACTIVE ↔ PAUSED sur le relais : plus de nouvelles demandes vers la mailbox HMAC. Les conversations déjà acceptées restent. Ce n’est pas un disparition réseau (le WebSocket peut rester ouvert).',
+      etat: 'Actif — réglage Alias OX-',
+    },
+    native: {
+      plain: 'Identique. L’état PAUSED est persisté en SecureStore + registre relais.',
+      etat: 'Actif — même commande relais',
+    },
+  },
+  {
+    name: 'X25519 ECDH (DM live)',
+    icon: KeyRound,
+    current: {
+      plain:
+        'Accord de secret sans l’écrire en clair. Chemin production : Phase 3 dmCrypto (racine DM + AES-GCM). Sert aussi aux couches oignon et au scellement des Sender Keys de groupe. Pas un Double Ratchet, pas de ML-KEM.',
+      etat: 'Actif — DM / oignon / scellement groupe',
+    },
+    native: {
+      plain:
+        'Même modèle. La racine DM reste liée à l’identité longue durée + conversationId — prebuild ne câble pas le module PQ.',
+      etat: 'Actif — même dmCrypto, PQ non branché',
+    },
+  },
+  {
+    name: 'Double Ratchet hybride PQ (module)',
+    icon: RefreshCw,
+    current: {
+      plain:
+        'Code présent : src/crypto/pq-double-ratchet/ (X25519 + ML-KEM-768, combiner HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768), AES-GCM ou XChaCha20, skipped keys, wipeState). Tests unitaires OK. Hooks encryptPqRatchetDm / decryptPqRatchetDm / isPqRatchetEnvelope. messaging.ts n’importe aucun de ces hooks — les DM live restent dmCrypto Phase 3. Ce n’est pas le Signal Protocol (pas de X3DH / prekeys).',
+      etat: 'Parallèle — module + tests · non câblé aux DM live',
+    },
+    native: {
+      plain:
+        'Identique. Prebuild / SQLCipher ne branchent pas le ratchet. Emergency wipe peut zéroïser un état ratchet s’il existait, mais le chat n’en crée pas.',
+      etat: 'Toujours parallèle — pas le chemin production',
     },
   },
   {
     name: 'Sender Keys (groupes)',
-    icon: ShieldCheck,
+    icon: Users,
     current: {
       plain:
-        'Chaîne style Signal (HMAC → clé message AES-GCM), pas le Double Ratchet complet. Chaque membre envoie avec sa propre chaîne ; pas de rattrapage si les numéros de message sont désordonnés.',
-      etat: 'Actif — chats de groupe',
+        'Chats de groupe uniquement (invites QR) : chaîne HMAC → clé message AES-GCM. Pas le Signal Protocol, pas de rattrapage si les numéros sautent. Les DM n’utilisent pas Sender Keys.',
+      etat: 'Actif — groupes seulement',
     },
     native: {
       plain:
-        'Identique. Build natif ne change pas le protocole groupe — seulement où l’état est stocké (SQLCipher vs mémoire).',
+        'Identique. Natif change le stockage (SQLCipher si ouvert), pas le protocole groupe.',
       etat: 'Actif — état en SQLCipher si ouvert',
     },
   },
@@ -143,12 +188,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Lock,
     current: {
       plain:
-        'Le cadenas du contenu : messages, média streamé, coffre local, enveloppes PIN, signalisation d’appel. Authentifie et chiffre en même temps.',
+        'Cadenas du contenu live : messages DM, wagons, OXMEDIA, coffre PIN, signalisation d’appel. Authentifie et chiffre ensemble.',
       etat: 'Actif — messages / média / vault',
     },
     native: {
       plain:
-        'Identique. Sur natif, les blobs chiffrés et l’historique peuvent vivre dans SQLCipher plutôt qu’en Maps JS.',
+        'Identique. Sur natif, historique et blobs peuvent vivre dans SQLCipher plutôt qu’en Maps JS.',
       etat: 'Actif — + persistance chiffrée locale',
     },
   },
@@ -157,12 +202,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Layers,
     current: {
       plain:
-        'Routage maison entrée → milieu → sortie sur WebSocket. Chaque couche = X25519 éphémère + HKDF + AES-GCM. Ce n’est pas Tor Browser / pas le réseau Tor. En dev, les 3 hops sont souvent le même process.',
+        'Routage maison ox-entry → ox-middle → ox-exit sur WebSocket. Chaque couche = X25519 éphémère + HKDF + AES-GCM. Ce n’est pas Tor Browser. En dev, les 3 hops sont souvent le même process.',
       etat: 'Actif si circuit + relais connectés',
     },
     native: {
       plain:
-        'Même protocole oignon. Un build natif ne multiplie pas les opérateurs : sans relais indépendants, l’oignon reste une simulation logique.',
+        'Même protocole. Prebuild ne crée pas trois opérateurs indépendants : sans nœuds séparés, l’oignon reste logique.',
       etat: 'Actif — ≠ Tor / ≠ multi-opérateurs',
     },
   },
@@ -171,13 +216,13 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Globe,
     current: {
       plain:
-        'Couche Tor optionnelle (Orbot VPN / daemon SOCKS / module tor-proxy). Sans Tor lié : fallback sur le relais LAN + oignon maison. Pas de promesse d’impossibilité de traçage — seulement « Tor 3-hop when available ».',
-      etat: 'Fallback direct — Tor non lié (web / Expo Go)',
+        'Web : non supporté. Expo Go / natif : Orbot VPN ou SOCKS optionnel. Sans Tor, le trafic reste relais LAN + oignon maison. Aucune promesse d’anonymat Tor-grade.',
+      etat: 'Web : non supporté · natif : Orbot optionnel',
     },
     native: {
       plain:
-        'Sur Android/iOS (prebuild) : module tor-proxy détecte Orbot et sonde SOCKS 9050/9150. VPN Orbot = trajet transparent ; sans Orbot / sans SOCKS → relais LAN direct. RN WebSocket ne fait pas SOCKS seul.',
-      etat: 'Tor prêt (SOCKS/VPN) si Orbot actif — sinon relais LAN direct',
+        'Module tor-proxy : Orbot + sondes SOCKS 9050/9150. VPN Orbot = trajet transparent. Sans Orbot / sans SOCKS → relais direct. RN WebSocket ne parle pas SOCKS tout seul.',
+      etat: 'Orbot si actif — sinon relais LAN',
     },
   },
   {
@@ -185,13 +230,27 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Route,
     current: {
       plain:
-        'Métronome 500 ms (premier plan) : enveloppes fixes de 2048 octets (AES-GCM). Wagon réel = en-tête + payload utile + padding ; wagon factice = padding aléatoire crypto, zéro écriture disque. L’E2EE du message reste à l’intérieur. Arrière-plan : ~45 s ou suspension (batterie / stores).',
-      etat: 'Actif dès que le relais WebSocket est connecté',
+        'Dès l’ouverture du coffre (ensureDecoyTrafficStarted) : métronome 500 ms, wagons de 2048 octets AES-GCM. Vrai payload ou padding aléatoire. Le compteur de battements s’affiche sur Profil. Arrière-plan ~45 s. Ça uniformise les tailles — ça n’empêche pas la corrélation de timing.',
+      etat: 'Actif dès le coffre ouvert (500 ms · battements)',
     },
     native: {
       plain:
-        'Identique. AppState ralentit le train en arrière-plan. Wagons factices = données aléatoires inertes uniquement (conformité store).',
+        'Identique (JS). AppState ralentit ou suspend le train en arrière-plan. Wagons factices = données aléatoires inertes (stores).',
       etat: 'Actif — keep-alive lent / suspendu en background',
+    },
+  },
+  {
+    name: 'Demandes d’ami / mailbox aveugle',
+    icon: Inbox,
+    current: {
+      plain:
+        'La demande part en oignon vers la mailbox HMAC, pas vers une IP. File d’attente locale (pending). Acceptation = échange X25519 + racine DM. Refus silencieux. DM / appels bloqués tant que pas « amis ».',
+      etat: 'Actif — pending + handshake',
+    },
+    native: {
+      plain:
+        'Même handshake. Graphe d’amis en SecureStore ; profil leurre = graphe vide.',
+      etat: 'Actif — graphe en SecureStore',
     },
   },
   {
@@ -199,12 +258,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Route,
     current: {
       plain:
-        'La racine DM tourne (HKDF + époque). Les anciennes époques restent locales pour lire l’historique — ce n’est pas une Perfect Forward Secrecy forte type Double Ratchet.',
+        'La racine DM tourne (HKDF + époque). Les anciennes époques restent locales pour relire l’historique — ce n’est pas une PFS type Double Ratchet.',
       etat: 'Actif — rotation configurable',
     },
     native: {
       plain:
-        'Identique. Natif stocke mieux l’état de rotation, mais conserve aussi les anciennes époques → PFS toujours faible face à une identité compromise.',
+        'Identique. Mieux stocké, mêmes époques archivées → PFS toujours faible si l’identité fuit.',
       etat: 'Actif — PFS faible (keyring d’époques)',
     },
   },
@@ -213,12 +272,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Database,
     current: {
       plain:
-        'Base locale chiffrée refusée sur web et Expo Go (Constants.appOwnership === expo). Fallback : Maps / mémoire — perdu au reload, pas une DB chiffrée.',
+        'Base locale chiffrée refusée sur web et Expo Go. Fallback : Maps / mémoire — perdu au reload, pas un coffre disque.',
       etat: 'Indisponible — mémoire / non chiffré',
     },
     native: {
       plain:
-        'Base locale chiffrée (clé 256 bits via SecureStore). Profils principal / leurre possibles. Exige prebuild + expo run:android|ios.',
+        'Base chiffrée (clé 256 bits via SecureStore). Profils principal / leurre. Exige prebuild + expo run:android|ios.',
       etat: 'Actif — coffre disque chiffré',
     },
   },
@@ -227,12 +286,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Lock,
     current: {
       plain:
-        'Sur Expo Go (iOS/Android) : Keychain / Keystore device-bound. Sur web : localStorage — pas un coffre OS.',
+        'Expo Go : Keychain / Keystore appareil. Web : localStorage — pas un coffre OS. Alias OX-, graines, racines DM.',
       etat: 'Expo Go : HW · Web : localStorage',
     },
     native: {
       plain:
-        'Coffre OS pour graines, clés wrap DB, racines DM, état de rotation. Session souvent derrière biométrie / verrouillage app (pas requireAuthentication à chaque lecture).',
+        'Coffre OS pour graines, wrap SQLCipher, racines DM, profil alias, rotation. Session souvent derrière biométrie (pas requireAuthentication à chaque lecture).',
       etat: 'Actif — Keychain / Keystore',
     },
   },
@@ -246,22 +305,8 @@ const PROTOCOLS: ProtocolItem[] = [
     },
     native: {
       plain:
-        'Verrou session via LocalAuthentication ; re-lock après inactivité / arrière-plan. Gate applicative — pas Secure Enclave obligatoire à chaque get.',
+        'Verrou session via LocalAuthentication ; re-lock après inactivité / arrière-plan. Gate applicative, pas Secure Enclave à chaque get.',
       etat: 'Actif si matériel + enrollment',
-    },
-  },
-  {
-    name: 'Alias à index aveugle (SHA-256)',
-    icon: Eye,
-    current: {
-      plain:
-        'Le relais range les demandes sous SHA-256(pepper ‖ alias), pas le texte de l’alias. Pepper commun au protocole (pas de sel par utilisateur).',
-      etat: 'Actif — boîtes contact',
-    },
-    native: {
-      plain:
-        'Identique. Natif ne renforce pas le modèle : connaître l’alias permet de recalculer l’index et souvent de sceller/déchiffrer la demande.',
-      etat: 'Actif — même pepper public',
     },
   },
   {
@@ -269,27 +314,13 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Shield,
     current: {
       plain:
-        'Sortie : strip métadonnées → chunks AES-GCM → blob chiffré → enveloppe OXMEDIA:2: (clés seulement) dans le chat E2EE. Entrée : déchiffrement en RAM. Vidéo / DOCX : best-effort sans ffmpeg.',
+        'Sortie : strip métadonnées → chunks AES-GCM → blob → enveloppe OXMEDIA:2: (clés seulement) dans le chat E2EE. Entrée : déchiffrement en RAM. Vidéo / DOCX : best-effort, pas de ffmpeg.',
       etat: 'Actif — v2 (+ legacy v1)',
     },
     native: {
       plain:
-        'Même pipeline. Prebuild n’ajoute pas encore de re-encode vidéo complet (pas de ffmpeg embarqué). Coffre médias peut s’adosser à la wrap key SQLCipher.',
+        'Même pipeline. Prebuild n’embarque pas ffmpeg. Le coffre médias peut s’adosser à la wrap key SQLCipher.',
       etat: 'Actif — + vault média SQL possible',
-    },
-  },
-  {
-    name: 'Handshake ami / portes DM',
-    icon: ShieldCheck,
-    current: {
-      plain:
-        'Demandes via oignon + mailbox aveugle ; acceptation échange les clés et ouvre la racine DM. Appels / DM bloqués tant que le statut n’est pas « amis ». Refus silencieux possible.',
-      etat: 'Actif',
-    },
-    native: {
-      plain:
-        'Identique côté protocole. Graphe d’amis persisté en SecureStore ; profil leurre = graphe vide.',
-      etat: 'Actif — graphe en SecureStore',
     },
   },
   {
@@ -297,12 +328,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: KeyRound,
     current: {
       plain:
-        'Trois emplacements. PIN → PBKDF2 → wrap AES-GCM. Sur web : dégradé (pas de wipe OS fiable). Expo Go : slots SecureStore OK, mais sans SQLCipher le leurre DB est limité.',
+        'Trois emplacements. PIN → PBKDF2 → wrap AES-GCM. Web : wipe OS non fiable. Expo Go : slots OK, leurre DB limité sans SQLCipher.',
       etat: 'Partiel — web / Expo Go dégradés',
     },
     native: {
       plain:
-        'Trois slots opaque SecureStore. Leurre = autre base SQLCipher ; contrainte = purge (pas de clé DB). Shake-to-wipe configurable.',
+        'Trois slots opaques SecureStore. Leurre = autre base SQLCipher ; contrainte = purge. Shake-to-wipe configurable.',
       etat: 'Actif — principal / leurre / contrainte',
     },
   },
@@ -311,12 +342,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Eye,
     current: {
       plain:
-        'Web : stub (pas de FLAG_SECURE). Expo Go : expo-screen-capture souvent disponible, avec quirks possibles. Masques JS / hold-to-reveal restent actifs.',
+        'Web : stub. Expo Go : expo-screen-capture souvent dispo, avec quirks. Masques JS / hold-to-reveal restent.',
       etat: 'Web : non · Expo Go : partiel',
     },
     native: {
       plain:
-        'Android FLAG_SECURE via preventScreenCaptureAsync ; flou App Switcher iOS ; masques JS. Limité face à un OS compromis ou une caméra externe.',
+        'Android FLAG_SECURE ; flou App Switcher iOS ; masques JS. Contournable si OS rooté ou caméra externe.',
       etat: 'Actif — prévention native',
     },
   },
@@ -325,12 +356,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: TriangleAlert,
     current: {
       plain:
-        'Web : désactivé. Expo Go : accéléromètre possible si l’option est activée sur l’écran de verrouillage.',
+        'Web : désactivé. Expo Go : accéléromètre si l’option est cochée sur l’écran de verrouillage.',
       etat: 'Web : non · Expo Go : possible',
     },
     native: {
       plain:
-        'Accelerometer sur LockScreen : secousse → purge duress si activé. Best-effort ; pas une garantie face à un malware.',
+        'Secousse sur LockScreen → purge contrainte si activé. Best-effort, pas une garantie malware.',
       etat: 'Actif si option + capteur',
     },
   },
@@ -339,12 +370,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Shield,
     current: {
       plain:
-        'Expo Go : signalisation AES-GCM seule — pas de react-native-webrtc. Web : média navigateur possible. TURN relay-only (pas STUN).',
+        'Signalisation AES-GCM (racine DM). Expo Go : pas de react-native-webrtc. Web : média navigateur possible. TURN relay-only (pas STUN).',
       etat: 'Expo Go : signalisation · Web : média OK',
     },
     native: {
       plain:
-        'react-native-webrtc après prebuild. Signalisation E2EE + DTLS-SRTP pour le média. Sans TURN valide, la signalisation aboutit mais l’audio peut échouer.',
+        'react-native-webrtc après prebuild. Signalisation E2EE + DTLS-SRTP. Sans TURN valide, l’audio peut échouer malgré un ring OK.',
       etat: 'Actif — média + DTLS-SRTP',
     },
   },
@@ -353,12 +384,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Eye,
     current: {
       plain:
-        'Bulles et média masqués ; appui long ~140 ms pour lire, relâchement re-masque. Peut forcer le masque si menace de capture détectée.',
+        'Bulles et média masqués ; appui long ~140 ms pour lire, relâchement re-masque. Peut forcer le masque si capture détectée.',
       etat: 'Actif dans le chat',
     },
     native: {
       plain:
-        'Identique, renforcé par FLAG_SECURE natif (moins de captures OS « propres »). Caméra externe / OS rooté restent hors portée.',
+        'Identique, plus FLAG_SECURE natif. Caméra externe / OS rooté hors portée.',
       etat: 'Actif + FLAG_SECURE',
     },
   },
@@ -372,7 +403,8 @@ const PROTECTIONS: ProtectionItem[] = [
       coverage: 'protege',
     },
     native: {
-      detail: 'Identique pour le contenu E2EE. Natif n’ajoute pas Tor ni obfuscation de trafic.',
+      detail:
+        'Identique pour le contenu E2EE. Train & wagons uniformise les tailles. Tor seulement si Orbot est réellement lié.',
       coverage: 'protege',
     },
   },
@@ -472,14 +504,40 @@ const PROTECTIONS: ProtectionItem[] = [
     },
   },
   {
-    label: 'Alias / pseudo sur le relais',
+    label: 'Alias OX- / pseudo sur le relais',
     current: {
-      detail: 'Index aveugle SHA-256 ; le texte d’alias n’est pas stocké sur le relais.',
-      coverage: 'protege',
+      detail:
+        'Texte jamais stocké : HMAC-SHA256 + mailbox aveugle + Ghost Mode. Connaître l’alias permet de recalculer l’index et souvent d’ouvrir le scellement.',
+      coverage: 'partiel',
     },
     native: {
-      detail: 'Identique.',
-      coverage: 'protege',
+      detail: 'Identique — prebuild ne change pas le HMAC ni le scellement lié à l’alias.',
+      coverage: 'partiel',
+    },
+  },
+  {
+    label: 'Compromis identité longue durée (PFS)',
+    current: {
+      detail:
+        'Racine DM re-dérivable. Module Double Ratchet PQ présent mais non câblé — les DM live n’ont pas de skipped keys ni de ratchet DH.',
+      coverage: 'non',
+    },
+    native: {
+      detail:
+        'Inchangé : prebuild ne branche pas le ratchet. SQLCipher protège le disque, pas la PFS réseau.',
+      coverage: 'non',
+    },
+  },
+  {
+    label: 'Analyse de taille / rythme des paquets',
+    current: {
+      detail:
+        'Train 500 ms, wagons 2048 o : les tailles se ressemblent. Un observateur global peut encore corréler le timing. ≠ Tor.',
+      coverage: 'partiel',
+    },
+    native: {
+      detail: 'Identique (métronome JS). Orbot n’est actif que s’il est vraiment branché.',
+      coverage: 'partiel',
     },
   },
   {
@@ -542,37 +600,39 @@ const PROTECTIONS: ProtectionItem[] = [
 ];
 
 const LIMITATIONS_CURRENT = [
-  'Ce n’est pas le Signal Protocol complet (pas de X3DH / Double Ratchet / prekeys).',
-  'Ce n’est pas Tor — oignon WebSocket custom à 3 sauts seulement (souvent un seul process en dev).',
-  'La rotation d’époques DM conserve d’anciennes clés localement → pas de PFS forte.',
-  'SQLCipher est refusé sur web et Expo Go ; l’historique n’est pas sur disque chiffré.',
-  'Web : SecureStore = localStorage ; pas de FLAG_SECURE ; pas de shake-to-wipe.',
-  'Expo Go : pas de média VoIP natif (react-native-webrtc) ; SQLCipher indisponible.',
-  'Un téléphone déverrouillé, un malware, ou une forensics mémoire avancée restent hors de portée.',
+  'Ce n’est pas le Signal Protocol (pas de X3DH / Double Ratchet / prekeys). Sender Keys = groupes seulement.',
+  'Le module PQ Double Ratchet / ML-KEM-768 existe à côté : il n’est pas branché sur le chat live (dmCrypto Phase 3).',
+  'Ce n’est pas Tor — oignon WebSocket 3 sauts (souvent un seul process en dev). Web : Tor non supporté.',
+  'Train & wagons masque les tailles, pas un adversaire réseau mondial.',
+  'HMAC d’alias : sel de protocole / relais, pas un secret par utilisateur. Scellement des demandes encore lié à l’alias.',
+  'Rotation d’époques DM : anciennes clés gardées localement → pas de PFS forte.',
+  'SQLCipher refusé sur web et Expo Go ; web SecureStore = localStorage ; pas de FLAG_SECURE web.',
+  'Expo Go : pas de média VoIP natif ; un téléphone déverrouillé / malware / RAM dump restent hors de portée.',
 ];
 
 const LIMITATIONS_NATIVE = [
-  'Ce n’est toujours pas le Signal Protocol (pas de X3DH / Double Ratchet / prekeys).',
-  'Ce n’est toujours pas Tor — même oignon maison ; prebuild ≠ réseau d’anonymat mondial.',
+  'Toujours pas Signal Protocol. PQ / ML-KEM toujours pas dans le chemin DM live.',
+  'Toujours pas Tor par défaut — oignon maison ; Orbot seulement s’il est vraiment lié.',
   'PFS faible : keyring d’époques + racine DM liée à l’identité longue durée.',
-  'SQLCipher + FLAG_SECURE + WebRTC média deviennent actifs — utiles, pas magiques.',
-  'Subscribe mailbox par fingerprint sans preuve de possession de la clé privée (côté relais).',
-  'Seeds de nœuds relais déterministes / publics dans le code de développement.',
-  'Un téléphone déverrouillé, un malware, ou une forensics mémoire avancée restent hors de portée.',
+  'HMAC d’alias et scellement contact inchangés (connaître OX-… suffit souvent).',
+  'SQLCipher + FLAG_SECURE + WebRTC média : utiles, pas magiques.',
+  'Subscribe mailbox par fingerprint sans preuve de clé privée (côté relais).',
+  'Seeds de nœuds relais déterministes / publics en développement.',
+  'Téléphone déverrouillé, malware, ou forensics mémoire : hors de portée.',
 ];
 
 const HERO_BY_MODE: Record<EvalMode, string> = {
   current:
-    'Lecture honnête de ce que tu as aujourd’hui en web ou Expo Go : chiffrement E2EE réel, mais coffre disque, FLAG_SECURE complet et VoIP natif absents ou dégradés. Pas de Signal Protocol, pas de Tor.',
+    'Inventaire live web / Expo Go : E2EE X25519 + AES-256-GCM, oignon 3 sauts WebSocket, train & wagons 500 ms, alias OX- en HMAC-SHA256, Ghost Mode, OXMEDIA:2. Double Ratchet / ML-KEM-768 = module + tests, pas le chat. Pas de Signal Protocol, pas de Tor, pas de SQLCipher.',
   native:
-    'Même inventaire si tu compiles un build natif (npx expo prebuild && expo run:android|ios) : SQLCipher, FLAG_SECURE, SecureStore HW, capteurs, WebRTC média. Ce qui ne change pas : pas Signal, pas Tor, PFS faible, forensics mémoire / OS hostile hors scope.',
+    'Même pile après prebuild (SQLCipher, FLAG_SECURE, SecureStore HW, VoIP média, Orbot optionnel). Inchangé : pas Signal, oignon ≠ Tor, HMAC d’alias identique, PQ non câblé, PFS faible, forensics / OS hostile hors scope.',
 };
 
 const SUMMARY_BY_MODE: Record<EvalMode, string> = {
   current:
-    'En résumé (web / Expo Go) : E2EE + oignon maison utiles contre l’écoute passive, mais pas de SQLCipher, protections d’écran / VoIP incomplètes — ce n’est pas le profil « téléphone durci ».',
+    'En résumé (web / Expo Go) : E2EE + oignon + train + alias aveugle tiennent contre l’écoute passive. Pas de coffre disque, pas Tor, pas Signal — ce n’est pas un téléphone durci.',
   native:
-    'En résumé (build natif) : chiffrement de bout en bout + oignon maison + SQLCipher + FLAG_SECURE + WebRTC — meilleurs contre extraction disque et captures OS basiques, pas une armure contre labo forensics, malware, ou adversaire réseau Tor-grade.',
+    'En résumé (build natif) : même crypto + SQLCipher + FLAG_SECURE + WebRTC. Mieux contre extraction disque et captures OS basiques — pas une armure labo / malware / adversaire Tor-grade.',
 };
 
 function coverageMeta(c: Coverage): { label: string; color: string; bg: string } {
@@ -656,8 +716,7 @@ export function SecurityProtocolsScreen({
                 Analyse approfondie · failles & solutions
               </OxText>
               <OxText variant="caption" muted>
-                Protocoles, angles d’attaque, roadmap P0–P2, matrice forensic —
-                lecture honnête (pas d’anonymat 100 %).
+                Protocoles live, angles d’attaque, roadmap P0–P2 — pas d’anonymat 100 %, pas de Signal, Double Ratchet PQ listé mais non câblé.
               </OxText>
             </View>
           </Pressable>
@@ -689,7 +748,7 @@ export function SecurityProtocolsScreen({
         <SectionHeader
           icon={BookOpen}
           title="Comme à un enfant"
-          subtitle="Le voyage d’un message, en 4 étapes (identique sur les deux modes)"
+          subtitle="Alias OX-, boîte chiffrée, oignon + train, ouverture — identique sur les deux modes"
         />
         <OxCard style={styles.section}>
           {CHILD_STEPS.map((step, i) => (
@@ -717,8 +776,8 @@ export function SecurityProtocolsScreen({
           title="Protocoles utilisés"
           subtitle={
             mode === 'current'
-              ? 'État réel en web / Expo Go'
-              : 'État attendu après prebuild natif'
+              ? 'Câblé aujourd’hui en web / Expo Go — rien d’inventé'
+              : 'Même pile ; seules les briques natives changent'
           }
         />
         {PROTOCOLS.map((p) => {

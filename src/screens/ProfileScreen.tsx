@@ -28,6 +28,7 @@ import {
   Lock,
   QrCode,
   Radio,
+  RefreshCw,
   Route,
   Settings,
   Search,
@@ -531,6 +532,14 @@ export function ProfileScreen({
                 label="Canal E2EE"
                 detail="X25519 ECDH · Sender Keys (groupes)"
                 ok
+                compact
+              />
+              <StatusLine
+                icon={RefreshCw}
+                label="Double Ratchet / PQ hybride"
+                detail="Module + tests · non câblé aux DM live"
+                ok={false}
+                warn
                 compact
               />
               <StatusLine

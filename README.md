@@ -25,6 +25,7 @@
 13. [Quick start](#quick-start)
 14. [État actuel (août 2026)](#état-actuel-août-2026)
 15. [Documentation](#documentation)
+    - **[Parcours E2E d’un message (crypto)](#parcours-e2e-crypto)** → [`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md)
 16. [Project layout](#project-layout)
 17. [Analyse approfondie (audit code live)](#analyse-approfondie-audit-code-live)
 
@@ -376,6 +377,8 @@ Inventaire in-app : **Profil → Protocoles** et **Analyse approfondie**. Miroir
 ---
 
 ## Documentation
+
+<a id="parcours-e2e-crypto"></a>
 
 ### Parcours E2E d’un message (crypto)
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   AppState,
@@ -11,7 +11,6 @@ import {
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import {
   Inbox,
-  QrCode,
   Settings,
   UserPlus,
 } from '../components/icons/lucide';
@@ -49,6 +48,7 @@ import {
   ensureCircuitAndConnect,
   ensureRelaySubscribed,
   getRelayClient,
+  subscribeIngestFailures,
 } from '../network';
 import {
   getWebRtcCallSession,
@@ -58,6 +58,10 @@ import {
 } from '../services';
 import { warmBlocklist } from '../moderation';
 import { colors, space, typography } from '../constants/theme';
+import {
+  SecureSearchBar,
+  type SecureSearchBarHandle,
+} from '../keyboard';
 
 /** FAB (58) + space above floating pill so list clears raised TgFab. */
 const FAB_CLEARANCE = 58 + 52;
@@ -73,9 +77,15 @@ import {
   type ScanDoneResult,
   type ScanMode,
 } from './ScanInviteScreen';
+import { AliasSettingsScreen } from './AliasSettingsScreen';
+import { DefenseDetailScreen } from './DefenseDetailScreen';
 import { ProfileScreen } from './ProfileScreen';
 import { SecurityDeepAnalysisScreen } from './SecurityDeepAnalysisScreen';
 import { SecurityProtocolsScreen } from './SecurityProtocolsScreen';
+import { SecuritySettingsScreen } from './SecuritySettingsScreen';
+import { ProtocolDetailScreen } from './ProtocolDetailScreen';
+import type { DefenseFeatureId } from '../security/defenseCatalog';
+import type { ProtocolId } from '../security/protocolCatalog';
 import { SettingsScreen } from './SettingsScreen';
 import { MediaVaultScreen } from './MediaVaultScreen';
 import {
@@ -94,10 +104,18 @@ type HubView =
   | { name: 'identity-qr' }
   /** Settings stack — opened from Chat/Contacts gear (not a tab). */
   | { name: 'settings' }
+  /** Alias OX- copy / QR / ghost / regen — opened from Profil. */
+  | { name: 'alias-settings' }
   /** Inventaire honnête des protocoles crypto / protections. */
   | { name: 'security-protocols' }
   /** Analyse approfondie : failles, solutions, matrice forensic. */
   | { name: 'security-deep-analysis'; from?: 'security-protocols' }
+  /** Détail d’un protocole listé sur Profil → Protocoles. */
+  | { name: 'protocol-detail'; protocolId: ProtocolId }
+  /** Détail Verrouillage & Défense (Profil). */
+  | { name: 'defense-detail'; featureId: DefenseFeatureId }
+  /** Sécurité avancée (PIN) ouverte depuis une fiche Défense. */
+  | { name: 'security-settings'; fromDefense?: DefenseFeatureId }
   | { name: 'detail'; conversationId: string }
   | {
       name: 'call';
@@ -140,6 +158,8 @@ export function ConversationsHub({
   const [toast, setToast] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [contactSearch, setContactSearch] = useState('');
+  const [contactSearchKbOpen, setContactSearchKbOpen] = useState(false);
+  const contactSearchRef = useRef<SecureSearchBarHandle>(null);
   const [pendingIncomingCount, setPendingIncomingCount] = useState(0);
   const [fabMenu, setFabMenu] = useState(false);
   const [callTarget, setCallTarget] = useState<CallContact | null>(null);
@@ -189,7 +209,8 @@ export function ConversationsHub({
         }
         setIdentity(id);
         await warmFriends();
-        await warmContactService();
+        // Register alias + subscribe blind mailbox with identity (not warm-only).
+        await warmContactService(id);
         await reloadList();
         try {
           const { getSessionKeyRotationState, maybeRotateSessionKeys } =
@@ -207,6 +228,10 @@ export function ConversationsHub({
         }
         try {
           await ensureCircuitAndConnect(id);
+          const { refreshAliasMailboxSubscription } = await import(
+            '../services/contactService'
+          );
+          await refreshAliasMailboxSubscription();
         } catch {
           /* état relais affiché dans la bannière */
         }
@@ -240,6 +265,12 @@ export function ConversationsHub({
       }
     });
   }, [identity, reloadList]);
+
+  useEffect(() => {
+    return subscribeIngestFailures((failure) => {
+      setToast(failure.messageFr);
+    });
+  }, []);
 
   useEffect(() => {
     if (!identity) {
@@ -497,6 +528,26 @@ export function ConversationsHub({
       case 'settings':
         setView({ name: 'tabs' });
         return true;
+      case 'alias-settings':
+        setView({ name: 'tabs' });
+        setTab('profile');
+        return true;
+      case 'protocol-detail':
+        setView({ name: 'tabs' });
+        setTab('profile');
+        return true;
+      case 'defense-detail':
+        setView({ name: 'tabs' });
+        setTab('profile');
+        return true;
+      case 'security-settings':
+        if (view.fromDefense) {
+          setView({ name: 'defense-detail', featureId: view.fromDefense });
+          return true;
+        }
+        setView({ name: 'tabs' });
+        setTab('profile');
+        return true;
       case 'security-protocols':
         setView({ name: 'tabs' });
         return true;
@@ -647,6 +698,57 @@ export function ConversationsHub({
     );
   }
 
+  if (view.name === 'alias-settings') {
+    return (
+      <AliasSettingsScreen
+        identity={identity}
+        onBack={() => {
+          handleHubBack();
+        }}
+      />
+    );
+  }
+
+  if (view.name === 'protocol-detail') {
+    return (
+      <ProtocolDetailScreen
+        protocolId={view.protocolId}
+        onBack={() => {
+          handleHubBack();
+        }}
+      />
+    );
+  }
+
+  if (view.name === 'defense-detail') {
+    return (
+      <DefenseDetailScreen
+        featureId={view.featureId}
+        onBack={() => {
+          handleHubBack();
+        }}
+        onOpenSecuritySettings={() =>
+          setView({
+            name: 'security-settings',
+            fromDefense: view.featureId,
+          })
+        }
+        onWiped={onSessionLocked}
+        onLock={onSessionLocked}
+      />
+    );
+  }
+
+  if (view.name === 'security-settings') {
+    return (
+      <SecuritySettingsScreen
+        onBack={() => {
+          handleHubBack();
+        }}
+      />
+    );
+  }
+
   if (view.name === 'security-protocols') {
     return (
       <SecurityProtocolsScreen
@@ -690,7 +792,7 @@ export function ConversationsHub({
     return (
       <ConversationDetailScreen
         conversationId={view.conversationId}
-        myFingerprint={identity.fingerprint}
+        identity={identity}
         onBack={() => {
           handleHubBack();
         }}
@@ -838,98 +940,119 @@ export function ConversationsHub({
             </View>
           </View>
 
-          <View style={styles.contactsSearchRow}>
-            <View style={styles.contactsSearchFlex}>
-              <TgSearchBar
-                value={contactSearch}
-                onChangeText={setContactSearch}
-                placeholder="Rechercher un contact"
-              />
-            </View>
-            <Pressable
-              style={styles.requestsShortcut}
-              hitSlop={8}
-              onPress={() => setView({ name: 'add-contact' })}
-              accessibilityLabel={
-                pendingIncomingCount > 0
-                  ? `Demandes de contacts, ${pendingIncomingCount} en attente`
-                  : 'Demandes de contacts'
-              }
-            >
-              <Inbox size={22} strokeWidth={2} color={colors.text} />
-              {pendingIncomingCount > 0 ? (
-                <View style={styles.requestsBadge}>
-                  <Text style={styles.requestsBadgeText}>
-                    {pendingIncomingCount > 99
-                      ? '99+'
-                      : String(pendingIncomingCount)}
-                  </Text>
-                </View>
-              ) : null}
-            </Pressable>
-          </View>
-
-          <FlatList
-            data={filteredContacts}
-            keyExtractor={(item) => item.fingerprint}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={
-              filteredContacts.length === 0
-                ? [styles.emptyList, { paddingBottom: listBottomPad }]
-                : [styles.listContent, { paddingBottom: listBottomPad }]
-            }
-            ListEmptyComponent={
-              <View style={styles.emptyBox}>
-                <Text style={styles.emptyTitle}>
-                  {contactSearch.trim()
-                    ? 'Aucun résultat'
-                    : 'Aucun contact'}
-                </Text>
-                {!contactSearch.trim() ? (
-                  <Text style={styles.emptySub}>
-                    Les contacts acceptés de part et d’autre apparaissent ici.
-                  </Text>
+          <SecureSearchBar
+            ref={contactSearchRef}
+            value={contactSearch}
+            onChangeText={setContactSearch}
+            placeholder="Rechercher un contact"
+            onFocusedChange={setContactSearchKbOpen}
+            trailingAccessory={
+              <Pressable
+                style={styles.requestsShortcut}
+                hitSlop={8}
+                onPress={() => setView({ name: 'add-contact' })}
+                accessibilityLabel={
+                  pendingIncomingCount > 0
+                    ? `Demandes de contacts, ${pendingIncomingCount} en attente`
+                    : 'Demandes de contacts'
+                }
+              >
+                <Inbox size={22} strokeWidth={2} color={colors.text} />
+                {pendingIncomingCount > 0 ? (
+                  <View style={styles.requestsBadge}>
+                    <Text style={styles.requestsBadgeText}>
+                      {pendingIncomingCount > 99
+                        ? '99+'
+                        : String(pendingIncomingCount)}
+                    </Text>
+                  </View>
                 ) : null}
-              </View>
+              </Pressable>
             }
-            renderItem={({ item: c }) => (
-              <TgChatRow
-                variant="card"
-                title={c.title}
-                preview="Ami · chiffré"
-                timeLabel=""
-                seed={c.seed}
-                onPress={() =>
-                  setView({
-                    name: 'detail',
-                    conversationId: c.conversationId,
-                  })
-                }
-                onMessagePress={() =>
-                  setView({
-                    name: 'detail',
-                    conversationId: c.conversationId,
-                  })
-                }
-                onCallPress={
-                  c.canCall
-                    ? () =>
-                        setCallTarget({
-                          conversationId: c.conversationId,
-                          peerFingerprint: c.fingerprint,
-                          displayName: c.title,
-                          seed: c.seed,
-                        })
-                    : undefined
-                }
-              />
-            )}
-          />
-          <TgFab
-            Icon={QrCode}
-            accessibilityLabel="Mon QR"
-            onPress={openQrHub}
-          />
+          >
+            <FlatList
+              data={filteredContacts}
+              keyExtractor={(item) => item.fingerprint}
+              keyboardShouldPersistTaps="handled"
+              onScrollBeginDrag={() => contactSearchRef.current?.blur()}
+              contentContainerStyle={
+                filteredContacts.length === 0
+                  ? [
+                      styles.emptyList,
+                      {
+                        paddingBottom: contactSearchKbOpen
+                          ? space.lg
+                          : listBottomPad,
+                      },
+                    ]
+                  : [
+                      styles.listContent,
+                      {
+                        paddingBottom: contactSearchKbOpen
+                          ? space.lg
+                          : listBottomPad,
+                      },
+                    ]
+              }
+              ListEmptyComponent={
+                <View style={styles.emptyBox}>
+                  <Text style={styles.emptyTitle}>
+                    {contactSearch.trim()
+                      ? 'Aucun résultat'
+                      : 'Aucun contact'}
+                  </Text>
+                  {!contactSearch.trim() ? (
+                    <Text style={styles.emptySub}>
+                      Les contacts acceptés de part et d’autre apparaissent ici.
+                    </Text>
+                  ) : null}
+                </View>
+              }
+              renderItem={({ item: c }) => (
+                <TgChatRow
+                  variant="card"
+                  title={c.title}
+                  preview="Ami · chiffré"
+                  timeLabel=""
+                  seed={c.seed}
+                  onPress={() => {
+                    contactSearchRef.current?.blur();
+                    setView({
+                      name: 'detail',
+                      conversationId: c.conversationId,
+                    });
+                  }}
+                  onMessagePress={() => {
+                    contactSearchRef.current?.blur();
+                    setView({
+                      name: 'detail',
+                      conversationId: c.conversationId,
+                    });
+                  }}
+                  onCallPress={
+                    c.canCall
+                      ? () => {
+                          contactSearchRef.current?.blur();
+                          setCallTarget({
+                            conversationId: c.conversationId,
+                            peerFingerprint: c.fingerprint,
+                            displayName: c.title,
+                            seed: c.seed,
+                          });
+                        }
+                      : undefined
+                  }
+                />
+              )}
+            />
+          </SecureSearchBar>
+          {!contactSearchKbOpen ? (
+            <TgFab
+              Icon={UserPlus}
+              accessibilityLabel="Ajouter un contact"
+              onPress={() => setView({ name: 'add-contact' })}
+            />
+          ) : null}
         </View>
       ) : null}
 
@@ -958,18 +1081,30 @@ export function ConversationsHub({
             contentBottomPad={tabContentBottomPad}
             onOpenQr={openQrHub}
             onOpenSettings={() => setView({ name: 'settings' })}
+            onOpenAliasSettings={() => setView({ name: 'alias-settings' })}
             onOpenSecurityProtocols={() =>
               setView({ name: 'security-protocols' })
             }
             onOpenSecurityDeepAnalysis={() =>
               setView({ name: 'security-deep-analysis' })
             }
+            onOpenProtocol={(protocolId) =>
+              setView({ name: 'protocol-detail', protocolId })
+            }
+            onOpenDefense={(featureId) =>
+              setView({ name: 'defense-detail', featureId })
+            }
             onLock={onSessionLocked}
           />
         </View>
       ) : null}
 
-      <TgTabBar active={tab} onChange={setTab} chatsBadge={unreadTotal} />
+      <TgTabBar
+        active={tab}
+        onChange={setTab}
+        chatsBadge={unreadTotal}
+        contactsBadge={pendingIncomingCount}
+      />
 
       <OxModal
         visible={fabMenu}
@@ -1072,17 +1207,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: space.lg,
     paddingTop: space.xl,
     paddingBottom: space.md,
-  },
-  contactsSearchRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-    paddingHorizontal: space.lg,
-    paddingTop: space.xl,
-    paddingBottom: space.md,
-  },
-  contactsSearchFlex: {
-    flex: 1,
   },
   requestsShortcut: {
     width: 40,

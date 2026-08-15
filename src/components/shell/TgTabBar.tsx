@@ -17,6 +17,7 @@ export type TgTabBarProps = {
   active: TgTabId;
   onChange: (tab: TgTabId) => void;
   chatsBadge?: number;
+  contactsBadge?: number;
 };
 
 /** Pill content height (vertical padding + icon + label). */
@@ -46,7 +47,12 @@ const TABS: Array<{ id: TgTabId; label: string; Icon: LucideIcon }> = [
   { id: 'profile', label: 'Profil', Icon: User },
 ];
 
-export function TgTabBar({ active, onChange, chatsBadge = 0 }: TgTabBarProps) {
+export function TgTabBar({
+  active,
+  onChange,
+  chatsBadge = 0,
+  contactsBadge = 0,
+}: TgTabBarProps) {
   const insets = useSafeAreaInsets();
   const bottomPad =
     Math.max(insets.bottom, space.sm) + TG_FLOATING_TAB_BOTTOM_GAP;
@@ -67,6 +73,12 @@ export function TgTabBar({ active, onChange, chatsBadge = 0 }: TgTabBarProps) {
           const on = tab.id === active;
           const Icon = tab.Icon;
           const tint = on ? colors.primary : colors.text;
+          const badgeCount =
+            tab.id === 'chats'
+              ? chatsBadge
+              : tab.id === 'contacts'
+                ? contactsBadge
+                : 0;
           return (
             <Pressable
               key={tab.id}
@@ -77,10 +89,10 @@ export function TgTabBar({ active, onChange, chatsBadge = 0 }: TgTabBarProps) {
             >
               <View style={styles.iconWrap}>
                 <Icon size={ICON_SIZE} strokeWidth={STROKE} color={tint} />
-                {tab.id === 'chats' && chatsBadge > 0 ? (
+                {badgeCount > 0 ? (
                   <View style={styles.badge}>
                     <Text style={styles.badgeText}>
-                      {chatsBadge > 99 ? '99+' : String(chatsBadge)}
+                      {badgeCount > 99 ? '99+' : String(badgeCount)}
                     </Text>
                   </View>
                 ) : null}

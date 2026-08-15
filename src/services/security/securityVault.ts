@@ -1,15 +1,15 @@
 /**
  * Duress / decoy / primary PIN vault.
  *
- * - PIN → KEK via PBKDF2-SHA256; wrap keys sealed with AES-256-GCM.
+ * - PIN → KEK via Argon2id (v2) or legacy PBKDF2-SHA256 (v1); wrap AES-256-GCM.
  * - Three identical SecureStore slots (a/b/c); unlock tries all (constant-time-ish).
  * - Duress slot carries no DB key — match triggers full purge.
+ * - New seals: Argon2id m=4096 / t=1 / p=1 + app pepper + device salt (~100–300 ms).
+ * - Legacy v1 PBKDF2 slots still open (dual-read). Kill-switch wipe at 5 failures.
  *
  * Native: SecureStore + SQLCipher. Web: degraded (localStorage / no wipe guarantee).
  */
 import { gcm } from '@noble/ciphers/aes.js';
-import { pbkdf2Async } from '@noble/hashes/pbkdf2.js';
-import { sha256 } from '@noble/hashes/sha2.js';
 import * as Crypto from 'expo-crypto';
 import { BackHandler, Platform } from 'react-native';
 
@@ -36,6 +36,7 @@ import {
   isSecureStoreSupported,
   setSecret,
   STORE_KEYS,
+  tryGetSecret,
 } from '../../storage/secureStore';
 import { clearMediaVaultKeyCache } from '../../vault/mediaCrypto';
 import { memoryMediaStore } from '../../vault/mediaMemory';
@@ -45,6 +46,31 @@ import {
   destroyAllVaultDatabases,
   resetVaultProfile,
 } from '../database/dbManager';
+import {
+  checkPinLockout,
+  clearPinAttempts,
+  recordPinFailure,
+  wipePinAttemptState,
+} from './pinAttemptGuard';
+import { AUTH_INVALID_FR } from './pinAttemptPolicy';
+import {
+  ARGON2_VAULT_PIN,
+  clearVaultKdfCaches,
+  deriveKekArgon2id,
+  deriveKekPbkdf2,
+  PBKDF2_ITERATIONS,
+  PBKDF2_ITERATIONS_LEGACY,
+  pbkdf2IterationsForLegacyRecord,
+  VAULT_SLOT_VERSION_ARGON2,
+  VAULT_SLOT_VERSION_PBKDF2,
+  wipeVaultDeviceSalt,
+  WRAP_KEY_LEN,
+} from './vaultPinKdf';
+import {
+  clearWordGuardCache,
+  isWordGuardConfigured,
+  wipeWordGuard,
+} from './wordGuard';
 
 /** SecureStore keys — slot labels are opaque (not primary/decoy/duress). */
 const SLOT_KEYS = [
@@ -58,10 +84,8 @@ const FRIENDS_KEY = 'ox.friends.v1';
 const BLOCKLIST_KEY = 'ox.moderation.blocklist.v1';
 const PREFS_KEY = 'ox.settings.prefs.v1';
 
-const PBKDF2_ITERATIONS = 120_000;
 const SALT_LEN = 16;
 const NONCE_LEN = 12;
-const WRAP_KEY_LEN = 32;
 const PIN_MIN = 4;
 const PIN_MAX = 12;
 
@@ -76,7 +100,9 @@ export type VaultUnlockSuccess =
       identitySeedHex?: string;
     }
   | { ok: true; mode: 'duress' }
-  | { ok: false; error: string };
+  /** Wipe-on-fail / autodestruction triggered — local vault purged. */
+  | { ok: true; mode: 'wiped' }
+  | { ok: false; error: string; lockedUntil?: number };
 
 export type SecurityVaultOptions = {
   /** Shake-to-wipe while lock screen is active (native). */
@@ -107,10 +133,19 @@ type SlotPayload = {
 };
 
 type SlotRecord = {
-  v: 1;
+  /** 1 = legacy PBKDF2; 2 = Argon2id + pepper. */
+  v: typeof VAULT_SLOT_VERSION_PBKDF2 | typeof VAULT_SLOT_VERSION_ARGON2;
   saltHex: string;
   nonceHex: string;
   ctHex: string;
+  /** PBKDF2 iterations (v1 only); omit = legacy 120k. */
+  c?: number;
+  /** Explicit KDF id (v2). */
+  kdf?: 'argon2id' | 'pbkdf2';
+  /** Argon2 memory (KiB), time, parallelism — sealed with v2. */
+  m?: number;
+  t?: number;
+  p?: number;
 };
 
 type StoredOpts = SecurityVaultOptions & {
@@ -135,6 +170,12 @@ const DEFAULT_OPTS: StoredOpts = {
 
 let cachedOpts: SecurityVaultOptions | null = null;
 
+/**
+ * RAM cache of sealed slot records for one unlock session — avoids repeated
+ * SecureStore disk reads while verifying PIN then words.
+ */
+let slotRecordCache: (SlotRecord | null)[] | null = null;
+
 function assertPinFormat(pin: string): void {
   if (!/^\d+$/.test(pin) || pin.length < PIN_MIN || pin.length > PIN_MAX) {
     throw new Error(`Le code doit contenir ${PIN_MIN} à ${PIN_MAX} chiffres.`);
@@ -152,19 +193,21 @@ function timingSafeEqualHex(a: string, b: string): boolean {
   return diff === 0;
 }
 
-async function deriveKek(pin: string, salt: Uint8Array): Promise<Uint8Array> {
-  return pbkdf2Async(sha256, utf8(pin), salt, {
-    c: PBKDF2_ITERATIONS,
-    dkLen: WRAP_KEY_LEN,
-  });
-}
-
 async function randomHex(bytes: number): Promise<string> {
   return bytesToHex(await Crypto.getRandomBytesAsync(bytes));
 }
 
 function encodeSlot(record: SlotRecord): string {
   return JSON.stringify(record);
+}
+
+function isWellFormedSlot(rec: SlotRecord): boolean {
+  return (
+    /^[0-9a-f]{32}$/i.test(rec.saltHex) &&
+    /^[0-9a-f]{24}$/i.test(rec.nonceHex) &&
+    /^[0-9a-f]{32,}$/i.test(rec.ctHex) &&
+    rec.ctHex.length % 2 === 0
+  );
 }
 
 function parseSlot(raw: string | null): SlotRecord | null {
@@ -174,22 +217,57 @@ function parseSlot(raw: string | null): SlotRecord | null {
   try {
     const parsed = JSON.parse(raw) as Partial<SlotRecord>;
     if (
-      parsed.v !== 1 ||
+      (parsed.v !== 1 && parsed.v !== 2) ||
       typeof parsed.saltHex !== 'string' ||
       typeof parsed.nonceHex !== 'string' ||
       typeof parsed.ctHex !== 'string'
     ) {
       return null;
     }
-    return {
-      v: 1,
+    const record: SlotRecord = {
+      v: parsed.v,
       saltHex: parsed.saltHex,
       nonceHex: parsed.nonceHex,
       ctHex: parsed.ctHex,
     };
+    if (typeof parsed.c === 'number' && Number.isInteger(parsed.c)) {
+      record.c = parsed.c;
+    }
+    if (parsed.kdf === 'argon2id' || parsed.kdf === 'pbkdf2') {
+      record.kdf = parsed.kdf;
+    }
+    if (typeof parsed.m === 'number' && Number.isInteger(parsed.m)) {
+      record.m = parsed.m;
+    }
+    if (typeof parsed.t === 'number' && Number.isInteger(parsed.t)) {
+      record.t = parsed.t;
+    }
+    if (typeof parsed.p === 'number' && Number.isInteger(parsed.p)) {
+      record.p = parsed.p;
+    }
+    return isWellFormedSlot(record) ? record : null;
   } catch {
     return null;
   }
+}
+
+async function deriveKekForRecord(
+  pin: string,
+  salt: Uint8Array,
+  record: SlotRecord,
+): Promise<Uint8Array> {
+  if (record.v === VAULT_SLOT_VERSION_ARGON2 || record.kdf === 'argon2id') {
+    return deriveKekArgon2id(pin, salt, {
+      t: record.t ?? ARGON2_VAULT_PIN.t,
+      m: record.m ?? ARGON2_VAULT_PIN.m,
+      p: record.p ?? ARGON2_VAULT_PIN.p,
+    });
+  }
+  return deriveKekPbkdf2(
+    pin,
+    salt,
+    pbkdf2IterationsForLegacyRecord(record.c),
+  );
 }
 
 async function sealPayload(
@@ -198,15 +276,19 @@ async function sealPayload(
 ): Promise<SlotRecord> {
   const salt = await Crypto.getRandomBytesAsync(SALT_LEN);
   const nonce = await Crypto.getRandomBytesAsync(NONCE_LEN);
-  const kek = await deriveKek(pin, salt);
+  const kek = await deriveKekArgon2id(pin, salt);
   try {
     const aes = gcm(kek, nonce);
     const ct = aes.encrypt(utf8(JSON.stringify(payload)));
     return {
-      v: 1,
+      v: VAULT_SLOT_VERSION_ARGON2,
       saltHex: bytesToHex(salt),
       nonceHex: bytesToHex(nonce),
       ctHex: bytesToHex(ct),
+      kdf: 'argon2id',
+      m: ARGON2_VAULT_PIN.m,
+      t: ARGON2_VAULT_PIN.t,
+      p: ARGON2_VAULT_PIN.p,
     };
   } finally {
     wipeBytes(kek);
@@ -226,7 +308,7 @@ async function tryOpenSlot(
     salt = hexToBytes(record.saltHex);
     nonce = hexToBytes(record.nonceHex);
     const ct = hexToBytes(record.ctHex);
-    kek = await deriveKek(pin, salt);
+    kek = await deriveKekForRecord(pin, salt, record);
     const aes = gcm(kek, nonce);
     const pt = aes.decrypt(ct);
     const text = new TextDecoder().decode(pt);
@@ -260,8 +342,21 @@ async function sealJunk(): Promise<SlotRecord> {
   return sealPayload(junkPin, { t: 'j' });
 }
 
-async function readAllSlots(): Promise<(SlotRecord | null)[]> {
-  return Promise.all(SLOT_KEYS.map((key) => getSecretQuiet(key).then(parseSlot)));
+export function clearVaultSlotCache(): void {
+  slotRecordCache = null;
+}
+
+async function readAllSlots(
+  options?: { bypassCache?: boolean },
+): Promise<(SlotRecord | null)[]> {
+  if (!options?.bypassCache && slotRecordCache) {
+    return slotRecordCache;
+  }
+  const slots = await Promise.all(
+    SLOT_KEYS.map((key) => getSecretQuiet(key).then(parseSlot)),
+  );
+  slotRecordCache = slots;
+  return slots;
 }
 
 async function writeSlot(index: number, record: SlotRecord): Promise<void> {
@@ -269,7 +364,13 @@ async function writeSlot(index: number, record: SlotRecord): Promise<void> {
   if (!key) {
     throw new Error('Emplacement coffre invalide.');
   }
+  clearVaultSlotCache();
   await setSecret(key, encodeSlot(record));
+  // Refresh cache entry after write.
+  if (!slotRecordCache) {
+    slotRecordCache = [null, null, null];
+  }
+  slotRecordCache[index] = record;
 }
 
 function parseOpts(raw: string | null): StoredOpts {
@@ -340,13 +441,133 @@ export async function updateSecurityVaultOptions(
   return { shakeToWipe: next.shakeToWipe, exitAfterPurge: next.exitAfterPurge };
 }
 
+/**
+ * Wipe PIN slots, vault opts, word-guard, and pin-attempt state so the next
+ * gate reconcile returns first-run PinSetup. Does not exit the app and does
+ * not wipe the long-term identity seed (unlike full duress purge).
+ */
+export async function resetLocalVaultGate(): Promise<void> {
+  clearVaultSlotCache();
+  clearWordGuardCache();
+  clearVaultKdfCaches();
+  for (const key of SLOT_KEYS) {
+    await deleteSecretQuiet(key);
+  }
+  await deleteSecretQuiet(OPTS_KEY);
+  await wipeWordGuard().catch(() => undefined);
+  await wipePinAttemptState().catch(() => undefined);
+  cachedOpts = null;
+}
+
+async function wipeCorruptPrimaryGate(opts: StoredOpts): Promise<{
+  pinConfigured: false;
+  wordConfigured: false;
+}> {
+  clearVaultSlotCache();
+  clearWordGuardCache();
+  for (const key of SLOT_KEYS) {
+    await deleteSecretQuiet(key);
+  }
+  await wipeWordGuard().catch(() => undefined);
+  await wipePinAttemptState().catch(() => undefined);
+  await persistOpts({
+    ...opts,
+    primary: false,
+    decoy: false,
+    duress: false,
+  });
+  return { pinConfigured: false, wordConfigured: false };
+}
+
+/**
+ * Reconcile SecureStore gate flags with real slot records.
+ *
+ * Partial / crashed first-run (or a false crypto timeout that still wrote
+ * SecureStore) can leave `primary: true` without a usable slot / wrap key.
+ * Those must return PinSetup — not LockScreen with a false auth error.
+ *
+ * Never throws — SecureStore soft-failures return first-run flags so the UI
+ * can offer PinSetup / « Réinitialiser le coffre » instead of a stuck error.
+ */
+export async function reconcileVaultGate(): Promise<{
+  pinConfigured: boolean;
+  wordConfigured: boolean;
+}> {
+  try {
+    const opts = await loadStoredOpts();
+    const slots = await readAllSlots({ bypassCache: true });
+    const slotIndexOk =
+      opts.primarySlot >= 0 && opts.primarySlot < SLOT_KEYS.length;
+    const primarySlot = slotIndexOk ? slots[opts.primarySlot] : null;
+
+    const primaryOk = Boolean(opts.primary && primarySlot);
+    const decoyOk = Boolean(
+      opts.decoy &&
+        opts.decoySlot >= 0 &&
+        opts.decoySlot < SLOT_KEYS.length &&
+        slots[opts.decoySlot],
+    );
+    const duressOk = Boolean(
+      opts.duress &&
+        opts.duressSlot >= 0 &&
+        opts.duressSlot < SLOT_KEYS.length &&
+        slots[opts.duressSlot],
+    );
+
+    // Flag without parseable/well-formed primary slot → first-run PinSetup.
+    if (opts.primary && !primaryOk) {
+      return wipeCorruptPrimaryGate(opts);
+    }
+
+    // Sealed primary exists but DB wrap key is missing (not a SecureStore
+    // rejection — only an explicit miss / invalid hex). Mid-setup corruption.
+    if (primaryOk) {
+      const wrap = await tryGetSecret(STORE_KEYS.DB_WRAP_KEY);
+      if (
+        wrap.ok &&
+        (wrap.value == null || !/^[0-9a-f]{64}$/i.test(wrap.value))
+      ) {
+        return wipeCorruptPrimaryGate(opts);
+      }
+    }
+
+    const flagsDirty =
+      primaryOk !== opts.primary ||
+      decoyOk !== opts.decoy ||
+      duressOk !== opts.duress;
+
+    if (flagsDirty) {
+      await persistOpts({
+        ...opts,
+        primary: primaryOk,
+        decoy: decoyOk,
+        duress: duressOk,
+      });
+    }
+
+    let wordConfigured = false;
+    if (primaryOk) {
+      wordConfigured = await isWordGuardConfigured();
+    } else if (await isWordGuardConfigured()) {
+      // Word guard without a verified primary PIN is orphan state.
+      await wipeWordGuard().catch(() => undefined);
+    }
+
+    return { pinConfigured: primaryOk, wordConfigured };
+  } catch {
+    return { pinConfigured: false, wordConfigured: false };
+  }
+}
+
 export async function getPinConfigStatus(): Promise<PinConfigStatus> {
+  await reconcileVaultGate();
   const opts = await loadStoredOpts();
   return {
     primary: opts.primary,
     decoy: opts.decoy,
     duress: opts.duress,
-    pinGateEnabled: opts.primary || opts.decoy || opts.duress,
+    /** Gate requires a verified primary slot — decoy/duress alone is not enough. */
+    pinGateEnabled: opts.primary,
     options: {
       shakeToWipe: opts.shakeToWipe,
       exitAfterPurge: opts.exitAfterPurge,
@@ -356,15 +577,27 @@ export async function getPinConfigStatus(): Promise<PinConfigStatus> {
 }
 
 export async function isVaultPinConfigured(): Promise<boolean> {
-  const status = await getPinConfigStatus();
-  return status.pinGateEnabled;
+  const { pinConfigured } = await reconcileVaultGate();
+  return pinConfigured;
+}
+
+function yieldCrypto(): Promise<void> {
+  return new Promise((resolve) => {
+    // Prefer rAF when available (web / RN) so paint can flush; else setTimeout(0).
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => resolve());
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
 }
 
 async function ensureSlotSkeleton(): Promise<void> {
-  const slots = await readAllSlots();
+  const slots = await readAllSlots({ bypassCache: true });
   for (let i = 0; i < SLOT_KEYS.length; i += 1) {
     if (!slots[i]) {
       try {
+        await yieldCrypto();
         await writeSlot(i, await sealJunk());
       } catch {
         // Web / unavailable — leave empty.
@@ -377,9 +610,10 @@ async function assertPinNotColliding(
   pin: string,
   except?: SlotKind,
 ): Promise<void> {
-  const slots = await readAllSlots();
+  const slots = await readAllSlots({ bypassCache: true });
   for (const rec of slots) {
     if (!rec) continue;
+    await yieldCrypto();
     const opened = await tryOpenSlot(pin, rec);
     if (!opened) continue;
     if (except && opened.t === except) continue;
@@ -387,16 +621,39 @@ async function assertPinNotColliding(
   }
 }
 
-export async function setPrimaryPin(pin: string): Promise<void> {
+export async function setPrimaryPin(
+  pin: string,
+): Promise<{ wrapKeyHex: string }> {
   assertPinFormat(pin);
-  await assertPinNotColliding(pin, 'p');
-  const wrapKeyHex = await getOrCreateDbWrapKey();
-  await ensureSlotSkeleton();
   const opts = await loadStoredOpts();
+  const firstPrimary = !opts.primary;
+
+  // CRITICAL (PinSetup → WordGuard): on first-run seal ONE primary slot only.
+  // Never KDF-probe leftover junk and never await junk padding before onConfigured.
+  if (!opts.primary && !opts.decoy && !opts.duress) {
+    clearVaultSlotCache();
+    await Promise.all(SLOT_KEYS.map((key) => deleteSecretQuiet(key)));
+  } else {
+    await assertPinNotColliding(pin, 'p');
+  }
+
+  // Let « Enregistrement… » paint once, then a single Argon2id seal.
+  await yieldCrypto();
+  const wrapKeyHex = await getOrCreateDbWrapKey();
   const target = opts.primarySlot;
   const record = await sealPayload(pin, { t: 'p', k: wrapKeyHex });
   await writeSlot(target, record);
+  // First-time primary must re-enroll word guard (never skip to LockScreen
+  // with an orphan word-guard commitment from a failed earlier attempt).
+  if (firstPrimary) {
+    await wipeWordGuard().catch(() => undefined);
+  }
   await persistOpts({ ...opts, primary: true });
+  // Junk-pad AFTER WordGuard has painted — never compete with the gate transition.
+  setTimeout(() => {
+    void ensureSlotSkeleton().catch(() => undefined);
+  }, 2_000);
+  return { wrapKeyHex };
 }
 
 export async function setDecoyPin(pin: string): Promise<void> {
@@ -433,7 +690,7 @@ export async function setDuressPin(pin: string): Promise<void> {
 
 export async function clearDecoyPin(confirmPin: string): Promise<void> {
   assertPinFormat(confirmPin);
-  const slots = await readAllSlots();
+  const slots = await readAllSlots({ bypassCache: true });
   for (let i = 0; i < slots.length; i += 1) {
     const rec = slots[i];
     if (!rec) continue;
@@ -445,12 +702,12 @@ export async function clearDecoyPin(confirmPin: string): Promise<void> {
       return;
     }
   }
-  throw new Error('Code incorrect.');
+  throw new Error(AUTH_INVALID_FR);
 }
 
 export async function clearDuressPin(confirmPin: string): Promise<void> {
   assertPinFormat(confirmPin);
-  const slots = await readAllSlots();
+  const slots = await readAllSlots({ bypassCache: true });
   for (let i = 0; i < slots.length; i += 1) {
     const rec = slots[i];
     if (!rec) continue;
@@ -462,45 +719,120 @@ export async function clearDuressPin(confirmPin: string): Promise<void> {
       return;
     }
   }
-  throw new Error('Code incorrect.');
+  throw new Error(AUTH_INVALID_FR);
 }
 
 /**
- * Unlock with PIN. Always evaluates every slot before returning (no early exit).
- * Error copy is identical for wrong PIN / missing config.
+ * Lock-auth kill-switch: always wipe at PIN_FAIL_WIPE_AT (5), independent of
+ * the wipe-on-fail preference toggle.
  */
-export async function unlockWithPin(pin: string): Promise<VaultUnlockSuccess> {
-  if (!/^\d+$/.test(pin) || pin.length < PIN_MIN || pin.length > PIN_MAX) {
-    return { ok: false, error: 'Code incorrect.' };
+async function rejectFailedPin(): Promise<VaultUnlockSuccess> {
+  const failure = await recordPinFailure({ sleep: true });
+  if (failure.shouldWipe) {
+    try {
+      const { executeEmergencyWipe } = await import('./EmergencyWipe');
+      await executeEmergencyWipe({ exitAfterPurge: true });
+    } catch {
+      await executeDuressPurge({ exitAfterPurge: true });
+    }
+    await wipePinAttemptState();
+    clearVaultSlotCache();
+    clearWordGuardCache();
+    clearVaultKdfCaches();
+    return { ok: true, mode: 'wiped' };
+  }
+  const now = Date.now();
+  if (failure.state.lockedUntil > now) {
+    return {
+      ok: false,
+      error: AUTH_INVALID_FR,
+      lockedUntil: failure.state.lockedUntil,
+    };
+  }
+  return { ok: false, error: AUTH_INVALID_FR };
+}
+
+/**
+ * Same anti-bruteforce path as a wrong PIN (word-guard miss, etc.).
+ * Identical user-facing error copy — no oracle.
+ */
+export async function failUnlockAttempt(): Promise<VaultUnlockSuccess> {
+  return rejectFailedPin();
+}
+
+/** Call after PIN + word guard both succeed. */
+export async function confirmUnlockSuccess(): Promise<void> {
+  await clearPinAttempts();
+  // Keep slot cache warm for the open session; cleared on lock/wipe.
+}
+
+export type UnlockWithPinOptions = {
+  /**
+   * When false, leave the fail counter intact so a later word-guard miss
+   * still increments the same anti-bruteforce streak. Default true.
+   */
+  clearAttemptsOnSuccess?: boolean;
+};
+
+/**
+ * Unlock with PIN. Always evaluates every slot before returning (no early exit).
+ * Error copy is identical for wrong PIN / missing config (no length / digit oracle).
+ * Rate-limited: exponential backoff, kill-switch wipe at 5 consecutive failures.
+ */
+export async function unlockWithPin(
+  pin: string,
+  options?: UnlockWithPinOptions,
+): Promise<VaultUnlockSuccess> {
+  const clearAttempts = options?.clearAttemptsOnSuccess !== false;
+  const lock = await checkPinLockout();
+  if (!lock.ok) {
+    return {
+      ok: false,
+      error: AUTH_INVALID_FR,
+      lockedUntil: lock.lockedUntil,
+    };
   }
 
+  const formatOk =
+    /^\d+$/.test(pin) && pin.length >= PIN_MIN && pin.length <= PIN_MAX;
+
+  // Best-effort constant work: always touch all slots (or dummy KEK) even if format bad.
+  // Use session RAM cache after first SecureStore read.
   const slots = await readAllSlots();
   const hits: SlotPayload[] = [];
+  const workPin = formatOk ? pin : '0000';
 
   for (const rec of slots) {
+    await yieldCrypto();
     if (!rec) {
       const salt = await Crypto.getRandomBytesAsync(SALT_LEN);
-      const kek = await deriveKek(pin, salt);
+      const kek = await deriveKekArgon2id(workPin, salt);
       wipeBytes(kek);
       wipeBytes(salt);
       continue;
     }
-    const opened = await tryOpenSlot(pin, rec);
-    if (opened) {
+    const opened = await tryOpenSlot(workPin, rec);
+    if (formatOk && opened) {
       hits.push(opened);
     }
   }
 
-  if (hits.length === 0) {
-    return { ok: false, error: 'Code incorrect.' };
+  if (!formatOk || hits.length === 0) {
+    return rejectFailedPin();
   }
 
   const duress = hits.find((h) => h.t === 'u');
   if (duress) {
+    if (clearAttempts) {
+      await clearPinAttempts();
+    }
     return { ok: true, mode: 'duress' };
   }
   const decoy = hits.find((h) => h.t === 'd');
   if (decoy?.k) {
+    if (clearAttempts) {
+      await clearPinAttempts();
+    }
     return {
       ok: true,
       mode: 'decoy',
@@ -510,6 +842,9 @@ export async function unlockWithPin(pin: string): Promise<VaultUnlockSuccess> {
   }
   const primary = hits.find((h) => h.t === 'p');
   if (primary?.k) {
+    if (clearAttempts) {
+      await clearPinAttempts();
+    }
     try {
       const existing = await getSecretQuiet(STORE_KEYS.DB_WRAP_KEY);
       if (!existing || !timingSafeEqualHex(existing, primary.k)) {
@@ -521,7 +856,7 @@ export async function unlockWithPin(pin: string): Promise<VaultUnlockSuccess> {
     return { ok: true, mode: 'primary', wrapKeyHex: primary.k };
   }
 
-  return { ok: false, error: 'Code incorrect.' };
+  return rejectFailedPin();
 }
 
 export type PurgeResult = {
@@ -551,6 +886,13 @@ export async function executeDuressPurge(
     // ignore
   }
 
+  try {
+    const { wipeAllPqRatchetSessions } = await import('./EmergencyWipe');
+    await wipeAllPqRatchetSessions();
+  } catch {
+    // ignore
+  }
+
   stopEphemeralJanitor();
   clearSessionLock();
   clearIdentitySessionCache();
@@ -572,6 +914,8 @@ export async function executeDuressPurge(
   await wipeDbWrapKey().catch(() => undefined);
   await wipeStoredIdentity().catch(() => undefined);
 
+  clearVaultSlotCache();
+  clearWordGuardCache();
   for (const key of SLOT_KEYS) {
     await deleteSecretQuiet(key);
   }
@@ -582,6 +926,9 @@ export async function executeDuressPurge(
   await deleteSecretQuiet(STORE_KEYS.IDENTITY_QR_PREFS);
   await deleteSecretQuiet(STORE_KEYS.DB_WRAP_KEY);
   await deleteSecretQuiet(PREFS_KEY);
+  await wipeWordGuard().catch(() => undefined);
+  await wipePinAttemptState();
+  await wipeVaultDeviceSalt().catch(() => undefined);
 
   clearMediaVaultKeyCache();
   clearMediaVaultPreviewCache();
@@ -606,3 +953,10 @@ export async function executeDuressPurge(
 
 export const VAULT_PIN_MIN_LEN = PIN_MIN;
 export const VAULT_PIN_MAX_LEN = PIN_MAX;
+/** @deprecated New seals use Argon2id; kept for docs / legacy tooling. */
+export const VAULT_PIN_PBKDF2_ITERATIONS = PBKDF2_ITERATIONS;
+/** Legacy iteration count when a v1 slot record omits `c`. */
+export const VAULT_PIN_PBKDF2_ITERATIONS_LEGACY = PBKDF2_ITERATIONS_LEGACY;
+/** Active Argon2id params for newly sealed PIN slots. */
+export const VAULT_PIN_ARGON2 = ARGON2_VAULT_PIN;
+export { AUTH_INVALID_FR };

@@ -7,6 +7,15 @@ import websocket from '@fastify/websocket';
 import Fastify from 'fastify';
 import os from 'node:os';
 
+import {
+  ALIAS_SERVER_SALT,
+  aliasRegistryStats,
+  deleteBlindIndex,
+  isAliasMailboxActive,
+  registerBlindIndex,
+  regenerateBlindIndex,
+  toggleBlindIndex,
+} from './aliasRegistry.js';
 import { enqueueSealed, drainMailbox, peekMailboxCount } from './mailbox.js';
 import { normalizeRelayFingerprint } from './fingerprint.js';
 import { getNode, getNodeByRole, publicDirectory, RELAY_NODES } from './keys.js';
@@ -181,6 +190,43 @@ function processOnionCircuit(entryCell: SealedOnionCell): {
   };
 }
 
+function mailboxKeyFromOnion(recipientFingerprint: string): string {
+  return (
+    normalizeRelayFingerprint(recipientFingerprint) ??
+    recipientFingerprint.toLowerCase()
+  );
+}
+
+/**
+ * Store-and-forward to a fingerprint or ACTIVE alias mailbox.
+ * PAUSED (Ghost Mode) aliases: still ACK the onion, but do not enqueue —
+ * same observable result as an empty mailbox (does not leak paused vs missing).
+ */
+function deliverOnionResult(
+  sock: { send: (data: string) => void },
+  result: {
+    recipientFingerprint: string;
+    sealedEnvelopeJson: string;
+    hops: string[];
+  },
+): string {
+  const recipientFp = mailboxKeyFromOnion(result.recipientFingerprint);
+  const active = isAliasMailboxActive(recipientFp);
+  if (active) {
+    enqueueSealed(recipientFp, result.sealedEnvelopeJson);
+  }
+  sock.send(
+    JSON.stringify({
+      type: 'forward_ack',
+      hops: result.hops,
+    }),
+  );
+  if (active) {
+    pushDeliveries(recipientFp);
+  }
+  return recipientFp;
+}
+
 async function main(): Promise<void> {
   const app = Fastify({ logger: true });
   await app.register(cors, { origin: true });
@@ -300,6 +346,160 @@ async function main(): Promise<void> {
     return { ok: true, fingerprint: fp };
   });
 
+  /** OX- alias blind-index registry — plaintext alias never stored. */
+  app.get('/alias/salt', async () => ({
+    ok: true,
+    salt: ALIAS_SERVER_SALT,
+  }));
+
+  app.get('/alias/stats', async () => ({
+    ok: true,
+    ...aliasRegistryStats(),
+  }));
+
+  app.post('/alias/register', async (req, reply) => {
+    const body = req.body as {
+      blindIndex?: string;
+      ed25519PublicKeyHex?: string;
+      signatureHex?: string;
+      status?: 'ACTIVE' | 'PAUSED';
+    };
+    if (
+      typeof body?.blindIndex !== 'string' ||
+      typeof body?.ed25519PublicKeyHex !== 'string' ||
+      typeof body?.signatureHex !== 'string'
+    ) {
+      return reply.code(400).send({
+        ok: false,
+        error: 'blindIndex, ed25519PublicKeyHex, signatureHex requis',
+      });
+    }
+    const status = body.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE';
+    try {
+      const entry = registerBlindIndex({
+        blindIndex: body.blindIndex,
+        ed25519PublicKeyHex: body.ed25519PublicKeyHex,
+        signatureHex: body.signatureHex,
+        status,
+      });
+      return {
+        ok: true,
+        blindIndex: entry.blindIndex,
+        pendingBoxId: entry.pendingBoxId,
+        status: entry.status,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply.code(403).send({ ok: false, error: message });
+    }
+  });
+
+  app.post('/alias/toggle', async (req, reply) => {
+    const body = req.body as {
+      blindIndex?: string;
+      ed25519PublicKeyHex?: string;
+      signatureHex?: string;
+      status?: 'ACTIVE' | 'PAUSED';
+    };
+    if (
+      typeof body?.blindIndex !== 'string' ||
+      typeof body?.ed25519PublicKeyHex !== 'string' ||
+      typeof body?.signatureHex !== 'string' ||
+      (body.status !== 'ACTIVE' && body.status !== 'PAUSED')
+    ) {
+      return reply.code(400).send({
+        ok: false,
+        error: 'blindIndex, ed25519PublicKeyHex, signatureHex, status requis',
+      });
+    }
+    try {
+      const entry = toggleBlindIndex({
+        blindIndex: body.blindIndex,
+        ed25519PublicKeyHex: body.ed25519PublicKeyHex,
+        signatureHex: body.signatureHex,
+        status: body.status,
+      });
+      return {
+        ok: true,
+        blindIndex: entry.blindIndex,
+        pendingBoxId: entry.pendingBoxId,
+        status: entry.status,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply.code(403).send({ ok: false, error: message });
+    }
+  });
+
+  app.post('/alias/regenerate', async (req, reply) => {
+    const body = req.body as {
+      oldBlindIndex?: string;
+      newBlindIndex?: string;
+      ed25519PublicKeyHex?: string;
+      signatureHex?: string;
+      status?: 'ACTIVE' | 'PAUSED';
+    };
+    if (
+      typeof body?.oldBlindIndex !== 'string' ||
+      typeof body?.newBlindIndex !== 'string' ||
+      typeof body?.ed25519PublicKeyHex !== 'string' ||
+      typeof body?.signatureHex !== 'string'
+    ) {
+      return reply.code(400).send({
+        ok: false,
+        error:
+          'oldBlindIndex, newBlindIndex, ed25519PublicKeyHex, signatureHex requis',
+      });
+    }
+    try {
+      const entry = regenerateBlindIndex({
+        oldBlindIndex: body.oldBlindIndex,
+        newBlindIndex: body.newBlindIndex,
+        ed25519PublicKeyHex: body.ed25519PublicKeyHex,
+        signatureHex: body.signatureHex,
+        status: body.status === 'PAUSED' ? 'PAUSED' : 'ACTIVE',
+      });
+      return {
+        ok: true,
+        blindIndex: entry.blindIndex,
+        pendingBoxId: entry.pendingBoxId,
+        status: entry.status,
+      };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply.code(403).send({ ok: false, error: message });
+    }
+  });
+
+  app.post('/alias/delete', async (req, reply) => {
+    const body = req.body as {
+      blindIndex?: string;
+      ed25519PublicKeyHex?: string;
+      signatureHex?: string;
+    };
+    if (
+      typeof body?.blindIndex !== 'string' ||
+      typeof body?.ed25519PublicKeyHex !== 'string' ||
+      typeof body?.signatureHex !== 'string'
+    ) {
+      return reply.code(400).send({
+        ok: false,
+        error: 'blindIndex, ed25519PublicKeyHex, signatureHex requis',
+      });
+    }
+    try {
+      deleteBlindIndex({
+        blindIndex: body.blindIndex,
+        ed25519PublicKeyHex: body.ed25519PublicKeyHex,
+        signatureHex: body.signatureHex,
+      });
+      return { ok: true, deleted: body.blindIndex.toLowerCase() };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      return reply.code(403).send({ ok: false, error: message });
+    }
+  });
+
   app.get('/ws', { websocket: true }, (socket) => {
     const sub: SubSocket = {
       keys: new Set(),
@@ -393,10 +593,7 @@ async function main(): Promise<void> {
             return;
           }
           const result = processOnionCircuit(msg.cell);
-          const recipientFp =
-            normalizeRelayFingerprint(result.recipientFingerprint) ??
-            result.recipientFingerprint.toLowerCase();
-          enqueueSealed(recipientFp, result.sealedEnvelopeJson);
+          const recipientFp = deliverOnionResult(socket, result);
           let deliverKind = 'opaque';
           try {
             const parsed = JSON.parse(result.sealedEnvelopeJson) as {
@@ -413,17 +610,10 @@ async function main(): Promise<void> {
               recipient: recipientFp.slice(0, 12),
               kind: deliverKind,
               pending: peekMailboxCount(recipientFp),
+              aliasActive: isAliasMailboxActive(recipientFp),
             },
             'onion deliver',
           );
-          socket.send(
-            JSON.stringify({
-              type: 'forward_ack',
-              hops: result.hops,
-              // Never echo content — only hop path confirmation for debugging.
-            }),
-          );
-          pushDeliveries(recipientFp);
           return;
         }
 
@@ -548,17 +738,7 @@ async function main(): Promise<void> {
               return;
             }
             const result = processOnionCircuit(msg.cell);
-            const recipientFp =
-              normalizeRelayFingerprint(result.recipientFingerprint) ??
-              result.recipientFingerprint.toLowerCase();
-            enqueueSealed(recipientFp, result.sealedEnvelopeJson);
-            socket.send(
-              JSON.stringify({
-                type: 'forward_ack',
-                hops: result.hops,
-              }),
-            );
-            pushDeliveries(recipientFp);
+            deliverOnionResult(socket, result);
             return;
           }
           if (msg.type === 'call_signal') {

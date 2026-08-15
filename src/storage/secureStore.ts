@@ -1,6 +1,11 @@
 import * as SecureStore from 'expo-secure-store';
 import { Platform } from 'react-native';
 
+import {
+  SECURE_STORE_TIMEOUT_MS,
+  withTimeout,
+} from '../utils/withTimeout';
+
 /**
  * Hardware-backed vault (iOS Keychain / Android Keystore via Expo SecureStore).
  *
@@ -29,8 +34,10 @@ export const STORE_KEYS = {
   IDENTITY_OT_ACTIVE: 'ox.identity.ot.active.v1',
   /** Identity QR UX prefs: `{ qrDisabled, qrPersistent }`. */
   IDENTITY_QR_PREFS: 'ox.identity.qr.prefs.v1',
-  /** Ephemeral anonymous alias profile: `{ alias, updatedAt }`. */
+  /** Ephemeral anonymous alias profile: `{ alias, updatedAt }` (legacy @-format). */
   ALIAS_PROFILE: 'ox.alias.profile.v1',
+  /** OX- alias profile: `{ alias, status, blindIndex, updatedAt }`. */
+  OX_ALIAS_PROFILE: 'ox.alias.ox.v2',
   /** Pending alias contact requests (local only). */
   CONTACT_REQUESTS: 'ox.contacts.pending.v1',
   /**
@@ -119,6 +126,20 @@ function mapSecureStoreRejection(err: unknown): SecureStoreError {
   );
 }
 
+async function secureStoreCall<T>(
+  op: Promise<T>,
+  hangMessage: string,
+): Promise<T> {
+  try {
+    return await withTimeout(op, SECURE_STORE_TIMEOUT_MS, hangMessage);
+  } catch (err) {
+    if (err instanceof Error && err.message === hangMessage) {
+      throw new SecureStoreError(hangMessage, 'unavailable');
+    }
+    throw err;
+  }
+}
+
 export async function setSecret(
   key: string,
   value: string,
@@ -126,7 +147,11 @@ export async function setSecret(
 ): Promise<void> {
   assertNativeSecureStorage();
   try {
-    await SecureStore.setItemAsync(key, value, options);
+    // Android Keystore can hang indefinitely — never block unlock UI forever.
+    await secureStoreCall(
+      SecureStore.setItemAsync(key, value, options),
+      'Coffre sécurisé ne répond pas. Réessayez.',
+    );
   } catch (err) {
     throw mapSecureStoreRejection(err);
   }
@@ -138,7 +163,10 @@ export async function getSecret(
 ): Promise<string | null> {
   assertNativeSecureStorage();
   try {
-    return await SecureStore.getItemAsync(key, options);
+    return await secureStoreCall(
+      SecureStore.getItemAsync(key, options),
+      'Coffre sécurisé ne répond pas. Réessayez.',
+    );
   } catch (err) {
     throw mapSecureStoreRejection(err);
   }
@@ -166,7 +194,10 @@ export async function tryGetSecret(
     };
   }
   try {
-    const value = await SecureStore.getItemAsync(key, options);
+    const value = await secureStoreCall(
+      SecureStore.getItemAsync(key, options),
+      'Coffre sécurisé ne répond pas. Réessayez.',
+    );
     return { ok: true, value };
   } catch (err) {
     return { ok: false, error: mapSecureStoreRejection(err) };
@@ -191,7 +222,10 @@ export async function deleteSecret(
 ): Promise<void> {
   assertNativeSecureStorage();
   try {
-    await SecureStore.deleteItemAsync(key, options);
+    await secureStoreCall(
+      SecureStore.deleteItemAsync(key, options),
+      'Coffre sécurisé ne répond pas. Réessayez.',
+    );
   } catch (err) {
     throw mapSecureStoreRejection(err);
   }
@@ -206,7 +240,10 @@ export async function deleteSecretQuiet(
     return;
   }
   try {
-    await SecureStore.deleteItemAsync(key, options);
+    await secureStoreCall(
+      SecureStore.deleteItemAsync(key, options),
+      'Coffre sécurisé ne répond pas. Réessayez.',
+    );
   } catch {
     // ignore
   }

@@ -113,11 +113,25 @@ export function parseSealedEnvelope(json: string): SealedMessageEnvelope {
     }
     return parsed;
   }
+  const hasPq =
+    parsed.pqRatchet != null &&
+    typeof parsed.pqRatchet === 'object' &&
+    parsed.pqRatchet.protocol === 'pq-double-ratchet-v1' &&
+    typeof parsed.pqRatchet.wireJson === 'string';
   if (
-    typeof parsed.ciphertextHex !== 'string' ||
-    typeof parsed.nonceHex !== 'string'
+    !hasPq &&
+    (typeof parsed.ciphertextHex !== 'string' ||
+      typeof parsed.nonceHex !== 'string')
   ) {
     throw new Error('Enveloppe scellée invalide.');
+  }
+  if (hasPq) {
+    if (typeof parsed.ciphertextHex !== 'string') {
+      parsed.ciphertextHex = '00';
+    }
+    if (typeof parsed.nonceHex !== 'string') {
+      parsed.nonceHex = '00';
+    }
   }
   return parsed;
 }

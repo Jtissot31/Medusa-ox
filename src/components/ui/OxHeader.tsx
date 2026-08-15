@@ -6,6 +6,8 @@ import { colors, space } from '../../constants/theme';
 
 import { OxText } from './OxText';
 
+const BACK_HIT = 40;
+
 export type OxHeaderProps = {
   title: string;
   subtitle?: string;
@@ -20,21 +22,18 @@ export function OxHeader({ title, subtitle, onBack, right }: OxHeaderProps) {
       {onBack ? (
         <Pressable
           onPress={onBack}
-          hitSlop={12}
+          hitSlop={8}
+          accessibilityRole="button"
+          accessibilityLabel="Retour"
           style={({ pressed }) => [styles.back, pressed && styles.pressed]}
         >
-          <View style={styles.backInner}>
-            <ChevronLeft size={20} strokeWidth={2} color={colors.primary} />
-            <OxText variant="label" cyber>
-              Retour
-            </OxText>
-          </View>
+          <ChevronLeft size={24} strokeWidth={2} color={colors.primary} />
         </Pressable>
       ) : showSide ? (
-        <View style={styles.backSpacer} />
+        <View style={styles.side} />
       ) : null}
       <View style={[styles.center, !showSide && styles.centerFlush]}>
-        <OxText variant="title" numberOfLines={1}>
+        <OxText variant="title" numberOfLines={1} style={styles.title}>
           {title}
         </OxText>
         {subtitle ? (
@@ -46,7 +45,7 @@ export function OxHeader({ title, subtitle, onBack, right }: OxHeaderProps) {
       {right ? (
         <View style={styles.right}>{right}</View>
       ) : showSide ? (
-        <View style={styles.backSpacer} />
+        <View style={styles.side} />
       ) : null}
     </View>
   );
@@ -56,31 +55,40 @@ const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: space.sm,
     marginBottom: space.md,
   },
   back: {
-    minWidth: 72,
-  },
-  backInner: {
-    flexDirection: 'row',
+    width: BACK_HIT,
+    height: BACK_HIT,
     alignItems: 'center',
-    gap: 2,
+    justifyContent: 'center',
+    zIndex: 1,
   },
-  backSpacer: {
-    minWidth: 72,
+  side: {
+    width: BACK_HIT,
+    height: BACK_HIT,
   },
   center: {
     flex: 1,
+    minWidth: 0,
     alignItems: 'center',
+    justifyContent: 'center',
     gap: 2,
+    paddingHorizontal: space.xs,
   },
   centerFlush: {
     alignItems: 'flex-start',
+    paddingHorizontal: 0,
+  },
+  title: {
+    width: '100%',
+    textAlign: 'center',
   },
   right: {
-    minWidth: 72,
+    width: BACK_HIT,
+    minHeight: BACK_HIT,
     alignItems: 'flex-end',
+    justifyContent: 'center',
   },
   pressed: {
     opacity: 0.7,

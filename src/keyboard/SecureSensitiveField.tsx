@@ -8,11 +8,16 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { StyleSheet, Text, View } from 'react-native';
+import { StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { colors, radius, space, typography } from '../constants/theme';
 import { useAndroidBackHandler } from '../hooks/useAndroidBackHandler';
 import { noSelectTextStyle } from '../security/clipboardGuard';
+import {
+  loadDefensePreferences,
+  subscribeDefensePreferences,
+} from '../security/defensePreferences';
+import { isDefenseFeatureEnabled } from '../security/defenseToggle';
 
 import { prepareSecureInputSurface } from './androidKeyboardPolicy';
 import { CadenceGuard } from './cadenceGuard';
@@ -82,8 +87,20 @@ export const SecureSensitiveField = forwardRef<
   const [focused, setFocused] = useState(!compact);
   const focusedRef = useRef(focused);
   focusedRef.current = focused;
+  const [antiKeylog, setAntiKeylog] = useState(() =>
+    isDefenseFeatureEnabled('anti-keylog'),
+  );
   const imePolicy = useMemo(() => prepareSecureInputSurface(), []);
   const composerLayout = compact && (leadingAccessory != null || trailingAccessory != null);
+
+  useEffect(() => {
+    void loadDefensePreferences().then((p) => {
+      setAntiKeylog(Boolean(p['anti-keylog']));
+    });
+    return subscribeDefensePreferences((p) => {
+      setAntiKeylog(Boolean(p['anti-keylog']));
+    });
+  }, []);
 
   useEffect(() => {
     onFocusedChange?.(focused);
@@ -145,6 +162,51 @@ export const SecureSensitiveField = forwardRef<
   }, [guard, onCadenceLock, onChangeText]);
 
   const display = secureTextEntry ? '•'.repeat(value.length) : value;
+
+  if (!antiKeylog) {
+    const systemField = (
+      <TextInput
+        value={value}
+        onChangeText={onChangeText}
+        maxLength={maxLength}
+        secureTextEntry={secureTextEntry}
+        placeholder={placeholder}
+        placeholderTextColor={colors.textMuted}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setFocused(false)}
+        onSubmitEditing={onSubmit}
+        multiline={multiline}
+        style={[
+          styles.field,
+          styles.systemInput,
+          composerLayout && styles.fieldComposer,
+          focused &&
+            (composerLayout ? styles.fieldComposerFocused : styles.fieldFocused),
+        ]}
+        accessibilityLabel={label || 'Champ message'}
+      />
+    );
+    if (composerLayout) {
+      return (
+        <View style={styles.composerShell}>
+          <View style={styles.composerRow}>
+            {leadingAccessory}
+            <View style={styles.composerFieldSlot}>{systemField}</View>
+            {trailingAccessory}
+          </View>
+        </View>
+      );
+    }
+    return (
+      <View style={[styles.wrap, compact && styles.wrapCompact]}>
+        {label ? <Text style={styles.label}>{label}</Text> : null}
+        {systemField}
+        {compact ? null : (
+          <Text style={styles.hint}>Clavier système autorisé (anti-keylog off)</Text>
+        )}
+      </View>
+    );
+  }
 
   const fieldNode = (
     <View
@@ -249,6 +311,12 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     borderWidth: 1,
     borderColor: colors.borderSubtle,
+  },
+  systemInput: {
+    color: colors.text,
+    fontSize: typography.body,
+    fontFamily: typography.fontFamily,
+    paddingVertical: space.sm,
   },
   fieldComposer: {
     width: '100%',

@@ -7,5 +7,5 @@
     "forceConsistentCasingInFileNames": true
   },
   "include": ["**/*.ts", "**/*.tsx"],
-  "exclude": ["relay", "node_modules"]
+  "exclude": ["relay", "node_modules", "__tests__"]
 }

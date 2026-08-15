@@ -1,6 +1,8 @@
 import * as LocalAuthentication from 'expo-local-authentication';
 import { AppState, type AppStateStatus, Platform } from 'react-native';
 
+import { isDefenseFeatureEnabled } from '../security/defenseToggle';
+
 export type BiometricCapability = {
   hardware: boolean;
   enrolled: boolean;
@@ -95,7 +97,8 @@ function onAppStateChange(next: AppStateStatus): void {
     if (
       sessionUnlocked &&
       leftAt != null &&
-      Date.now() - leftAt >= BACKGROUND_LOCK_MS
+      Date.now() - leftAt >= BACKGROUND_LOCK_MS &&
+      isDefenseFeatureEnabled('auto-lock')
     ) {
       lockVaultSession();
     }

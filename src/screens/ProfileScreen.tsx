@@ -18,12 +18,18 @@ import {
 
 import {
   BadgeCheck,
+  Ban,
+  BellOff,
   ChevronDown,
   ChevronRight,
-  Contact,
   Database,
+  Eye,
+  EyeOff,
+  Ghost,
   Globe,
+  Hourglass,
   KeyRound,
+  Keyboard,
   Layers,
   Lock,
   QrCode,
@@ -33,8 +39,15 @@ import {
   Settings,
   Search,
   Shield,
+  ShieldAlert,
   ShieldCheck,
+  Smartphone,
+  Timer,
+  Trash,
+  WifiOff,
+  type LucideIcon,
 } from '../components/icons/lucide';
+import { TgAvatar } from '../components/shell';
 import {
   OxModal,
   OxScreen,
@@ -67,23 +80,63 @@ import {
   type SessionKeyRotationState,
 } from '../services/security/keyRotation';
 import {
+  getPinConfigStatus,
+  type PinConfigStatus,
+} from '../services/security/securityVault';
+import {
   getAliasProfile,
-  regenerateAlias,
   subscribeAlias,
   warmContactService,
   type AliasProfile,
 } from '../services/contactService';
+import {
+  DEFENSE_GROUPS,
+  defenseFeaturesInGroup,
+  defenseRowStatusFr,
+  defenseSectionSummaryFr,
+  type DefenseFeatureId,
+} from '../security/defenseCatalog';
+import {
+  getCachedDefensePreferences,
+  loadDefensePreferences,
+  setDefenseFeatureEnabled,
+  subscribeDefensePreferences,
+  type DefensePreferences,
+} from '../security/defensePreferences';
+import { DefenseSwitch } from '../security/DefenseSwitch';
+import { getDefenseToggleCapability } from '../security/defenseToggle';
+import type { ProtocolId } from '../security/protocolCatalog';
 import { isSecureStoreSupported } from '../storage';
 
 export type ProfileScreenProps = {
   identity: IdentityKeypair;
   onOpenQr: () => void;
   onOpenSettings: () => void;
+  onOpenAliasSettings: () => void;
   onOpenSecurityProtocols: () => void;
   onOpenSecurityDeepAnalysis: () => void;
+  /** Open a single-protocol detail page from the Protocoles expander. */
+  onOpenProtocol: (id: ProtocolId) => void;
+  /** Open a Verrouillage & Défense detail page. */
+  onOpenDefense: (id: DefenseFeatureId) => void;
   onLock: () => void;
   /** Extra scroll padding so content clears the floating tab bar. */
   contentBottomPad?: number;
+};
+
+const DEFENSE_ICONS: Record<DefenseFeatureId, LucideIcon> = {
+  'duress-pin': ShieldAlert,
+  'scrambled-keypad': Keyboard,
+  'kill-switch': Trash,
+  'auto-lock': Timer,
+  'screen-capture': EyeOff,
+  'decoy-mode': Ghost,
+  'dead-man-switch': Hourglass,
+  'stealth-push': BellOff,
+  'app-cloaking': Smartphone,
+  'wipe-on-fail': Ban,
+  'anti-keylog': Keyboard,
+  'network-kill': WifiOff,
 };
 
 function relayStatusFr(state: RelayConnectionState): {
@@ -147,6 +200,31 @@ function torRowFr(status: TorStatus): {
   }
   // Honest: custom onion still works; Tor is optional.
   return { detail: status.detailFr, ok: false, warn: true };
+}
+
+/** OX- alias + HMAC-SHA256 blind index — honest about Ghost Mode. */
+function aliasBlindRowFr(
+  alias: string,
+  status: AliasProfile['status'] | null,
+): { detail: string; ok: boolean; warn: boolean } {
+  if (!alias || alias === '—') {
+    return { detail: 'Aucun alias', ok: false, warn: true };
+  }
+  if (status === 'PAUSED') {
+    return {
+      detail: 'HMAC-SHA256 · Mode fantôme (demandes en pause)',
+      ok: true,
+      warn: true,
+    };
+  }
+  if (status === 'DELETED') {
+    return { detail: 'Supprimé', ok: false, warn: true };
+  }
+  return {
+    detail: 'HMAC-SHA256 · jamais en clair sur le relais',
+    ok: true,
+    warn: false,
+  };
 }
 
 /** SQLCipher / SecureStore — honest about web & Expo Go limits. */
@@ -283,12 +361,14 @@ export function ProfileScreen({
   identity,
   onOpenQr,
   onOpenSettings,
+  onOpenAliasSettings,
   onOpenSecurityProtocols,
   onOpenSecurityDeepAnalysis,
+  onOpenProtocol,
+  onOpenDefense,
   onLock,
   contentBottomPad,
 }: ProfileScreenProps) {
-  const [profile, setProfile] = useState<AliasProfile | null>(null);
   const [relayState, setRelayState] =
     useState<RelayConnectionState>('disconnected');
   const [circuit, setCircuit] = useState<Circuit | null>(() =>
@@ -302,23 +382,27 @@ export function ProfileScreen({
     () => getRelayClient().getObfuscationStatusFr(),
   );
   const [protocolsOpen, setProtocolsOpen] = useState(false);
+  const [defenseOpen, setDefenseOpen] = useState(false);
+  const [pinStatus, setPinStatus] = useState<PinConfigStatus | null>(null);
+  const [defensePrefs, setDefensePrefs] = useState<DefensePreferences>(() =>
+    getCachedDefensePreferences(),
+  );
   const [rotation, setRotation] = useState<SessionKeyRotationState | null>(
     null,
   );
   const [rotationModal, setRotationModal] = useState(false);
-  const [aliasBusy, setAliasBusy] = useState(false);
   const [nowTick, setNowTick] = useState(Date.now());
-
-  const reloadAlias = useCallback(async () => {
-    setProfile(await getAliasProfile());
-  }, []);
+  const [alias, setAlias] = useState('—');
+  const [aliasStatus, setAliasStatus] = useState<AliasProfile['status'] | null>(
+    null,
+  );
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      await warmContactService();
-      if (!cancelled) {
-        await reloadAlias();
+      await warmContactService(identity);
+      if (cancelled) {
+        return;
       }
       const before = await getSessionKeyRotationState();
       const after = await maybeRotateSessionKeys();
@@ -329,11 +413,6 @@ export function ProfileScreen({
         }
       }
     })();
-    const unsubAlias = subscribeAlias((next) => {
-      if (!cancelled) {
-        setProfile(next);
-      }
-    });
     const unsubRot = subscribeSessionKeyRotation((next) => {
       if (!cancelled) {
         setRotation(next);
@@ -341,10 +420,9 @@ export function ProfileScreen({
     });
     return () => {
       cancelled = true;
-      unsubAlias();
       unsubRot();
     };
-  }, [identity, reloadAlias]);
+  }, [identity]);
 
   useEffect(() => {
     const client = getRelayClient();
@@ -377,12 +455,53 @@ export function ProfileScreen({
     return () => clearInterval(id);
   }, []);
 
-  const alias = profile?.alias?.trim() || '—';
+  useEffect(() => {
+    void getAliasProfile().then((profile) => {
+      setAlias(profile.alias);
+      setAliasStatus(profile.status);
+    });
+    return subscribeAlias((profile) => {
+      setAlias(profile.alias);
+      setAliasStatus(profile.status);
+    });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void getPinConfigStatus().then((status) => {
+      if (!cancelled) {
+        setPinStatus(status);
+      }
+    });
+    void loadDefensePreferences().then((prefs) => {
+      if (!cancelled) {
+        setDefensePrefs(prefs);
+      }
+    });
+    const unsub = subscribeDefensePreferences((prefs) => {
+      if (!cancelled) {
+        setDefensePrefs(prefs);
+      }
+    });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!defenseOpen) {
+      return;
+    }
+    void getPinConfigStatus().then(setPinStatus);
+  }, [defenseOpen]);
+
   const fpShort = shortFingerprint(identity.fingerprint);
   const relay = relayStatusFr(relayState);
   const onion = onionStatusFr(circuit, relayState);
   const tor = torRowFr(torStatus);
   const localStore = localStorageStatusFr();
+  const aliasBlind = aliasBlindRowFr(alias, aliasStatus);
   const showTorAssist = Platform.OS !== 'web' && !torStatus.torActive;
 
   const onEnableTorOrbot = useCallback(() => {
@@ -408,18 +527,7 @@ export function ProfileScreen({
     : relay.ok
       ? 'E2EE · relais connecté'
       : 'E2EE actif';
-
-  const onRefreshAlias = async () => {
-    if (aliasBusy) {
-      return;
-    }
-    setAliasBusy(true);
-    try {
-      await regenerateAlias();
-    } finally {
-      setAliasBusy(false);
-    }
-  };
+  const defenseSummary = defenseSectionSummaryFr(pinStatus);
 
   const onPickInterval = async (interval: KeyRotationInterval) => {
     const prevEpoch = rotation?.epoch ?? 0;
@@ -456,21 +564,27 @@ export function ProfileScreen({
         }
       >
         <View style={styles.identityBlock}>
-          <View style={styles.avatarCircle}>
-            <Contact size={40} strokeWidth={1.75} color={colors.textSecondary} />
-          </View>
-          <Pressable
-            onPress={onRefreshAlias}
-            disabled={aliasBusy}
-            style={({ pressed }) => pressed && styles.pressed}
-          >
-            <OxText variant="title" style={styles.alias}>
+          <TgAvatar label="Profil" size={96} />
+          <View style={styles.aliasRow}>
+            <OxText variant="title" style={styles.alias} selectable>
               {alias}
             </OxText>
-            <OxText variant="caption" muted style={styles.aliasHint}>
-              {aliasBusy ? 'Nouvel alias…' : 'Appuyer pour régénérer l’alias'}
-            </OxText>
-          </Pressable>
+            <Pressable
+              onPress={onOpenAliasSettings}
+              hitSlop={12}
+              style={({ pressed }) => [
+                styles.aliasGear,
+                pressed && styles.pressed,
+              ]}
+              accessibilityLabel="Paramètres de l’alias"
+            >
+              <Settings
+                size={20}
+                strokeWidth={2}
+                color={colors.textSecondary}
+              />
+            </Pressable>
+          </View>
           <OxText variant="mono" style={styles.fpTiny} muted>
             {fpShort}
           </OxText>
@@ -508,6 +622,14 @@ export function ProfileScreen({
                 ok={onion.ok}
                 warn={onion.warn}
                 compact
+                onPress={() => onOpenProtocol('onion')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={Globe}
@@ -518,6 +640,14 @@ export function ProfileScreen({
                 ok={tor.ok}
                 warn={tor.warn}
                 compact
+                onPress={() => onOpenProtocol('tor')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={Route}
@@ -526,28 +656,59 @@ export function ProfileScreen({
                 ok={relay.ok}
                 warn={!relay.ok}
                 compact
+                onPress={() => onOpenProtocol('train-wagons')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={ShieldCheck}
                 label="Canal E2EE"
-                detail="X25519 ECDH · Sender Keys (groupes)"
+                detail="X25519 ECDH (DM) · Sender Keys (groupes)"
                 ok
                 compact
+                onPress={() => onOpenProtocol('e2ee-channel')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={RefreshCw}
                 label="Double Ratchet / PQ hybride"
-                detail="Module + tests · non câblé aux DM live"
-                ok={false}
-                warn
+                detail="Actif — DM live (X25519 + ML-KEM-768)"
+                ok
                 compact
+                onPress={() => onOpenProtocol('double-ratchet-pq')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={Lock}
                 label="AES-256-GCM"
-                detail="Messages / média"
+                detail="Messages / média OXMEDIA:2"
                 ok
                 compact
+                onPress={() => onOpenProtocol('aes-gcm')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={BadgeCheck}
@@ -555,6 +716,30 @@ export function ProfileScreen({
                 detail="Actif"
                 ok
                 compact
+                onPress={() => onOpenProtocol('ed25519')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
+              />
+              <StatusLine
+                icon={Eye}
+                label="Alias OX- / empreinte aveugle"
+                detail={aliasBlind.detail}
+                ok={aliasBlind.ok}
+                warn={aliasBlind.warn}
+                compact
+                onPress={() => onOpenProtocol('alias-ox')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={Radio}
@@ -563,6 +748,14 @@ export function ProfileScreen({
                 ok={relay.ok}
                 warn={relay.warn}
                 compact
+                onPress={() => onOpenProtocol('websocket-relay')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
               <StatusLine
                 icon={Database}
@@ -571,6 +764,14 @@ export function ProfileScreen({
                 ok={localStore.ok}
                 warn={localStore.warn}
                 compact
+                onPress={() => onOpenProtocol('local-store')}
+                trailing={
+                  <ChevronRight
+                    size={16}
+                    strokeWidth={2}
+                    color={colors.textMuted}
+                  />
+                }
               />
             </View>
           ) : null}
@@ -581,6 +782,129 @@ export function ProfileScreen({
             ok
             onPress={() => setRotationModal(true)}
           />
+          <StatusLine
+            icon={ShieldAlert}
+            label="Verrouillage & Défense"
+            detail={defenseSummary}
+            ok
+            onPress={() => setDefenseOpen((v) => !v)}
+            trailing={
+              defenseOpen ? (
+                <ChevronDown
+                  size={18}
+                  strokeWidth={2}
+                  color={colors.textMuted}
+                />
+              ) : (
+                <ChevronRight
+                  size={18}
+                  strokeWidth={2}
+                  color={colors.textMuted}
+                />
+              )
+            }
+          />
+          {defenseOpen ? (
+            <View style={styles.protocolList}>
+              {DEFENSE_GROUPS.map((group) => (
+                <View key={group.id} style={styles.defenseGroup}>
+                  <View style={styles.defenseGroupHeader}>
+                    <OxText variant="caption" style={styles.defenseGroupTitle}>
+                      {group.title}
+                    </OxText>
+                    <OxText variant="caption" muted>
+                      {group.subtitle}
+                    </OxText>
+                  </View>
+                  {defenseFeaturesInGroup(group.id).map((feature) => {
+                    const row = defenseRowStatusFr(
+                      feature.id,
+                      pinStatus,
+                      defensePrefs,
+                    );
+                    const Icon = DEFENSE_ICONS[feature.id];
+                    const toggle = getDefenseToggleCapability(
+                      feature.id,
+                      defensePrefs,
+                    );
+                    return (
+                      <View key={feature.id} style={styles.defenseRow}>
+                        <Pressable
+                          onPress={() => onOpenDefense(feature.id)}
+                          style={({ pressed }) => [
+                            styles.defenseRowMain,
+                            pressed && styles.pressed,
+                          ]}
+                          accessibilityRole="button"
+                          accessibilityLabel={`${feature.title}. ${row.detail}`}
+                        >
+                          <View
+                            style={[
+                              styles.statusIconCompact,
+                              {
+                                borderColor:
+                                  (row.warn
+                                    ? colors.statusWarning
+                                    : row.ok
+                                      ? colors.primary
+                                      : colors.textMuted) + '44',
+                              },
+                            ]}
+                          >
+                            <Icon
+                              size={14}
+                              strokeWidth={2}
+                              color={
+                                row.warn
+                                  ? colors.statusWarning
+                                  : row.ok
+                                    ? colors.primary
+                                    : colors.textMuted
+                              }
+                            />
+                          </View>
+                          <View style={styles.statusText}>
+                            <OxText variant="caption">{feature.title}</OxText>
+                            <OxText
+                              variant="caption"
+                              muted
+                              numberOfLines={2}
+                            >
+                              {row.detail}
+                            </OxText>
+                          </View>
+                          <ChevronRight
+                            size={16}
+                            strokeWidth={2}
+                            color={colors.textMuted}
+                          />
+                        </Pressable>
+                        <DefenseSwitch
+                          value={toggle.effectiveEnabled}
+                          disabled={!toggle.canToggle}
+                          onValueChange={
+                            toggle.canToggle
+                              ? (v) => {
+                                  void setDefenseFeatureEnabled(
+                                    feature.id,
+                                    v,
+                                  );
+                                }
+                              : undefined
+                          }
+                          accessibilityLabel={
+                            toggle.canToggle
+                              ? `Activer ${feature.title}`
+                              : `${feature.title} — ${toggle.disabledReasonFr ?? 'indisponible'}`
+                          }
+                        />
+                      </View>
+                    );
+                  })}
+                </View>
+              ))}
+            </View>
+          ) : null}
         </View>
 
         <View style={styles.actionsBlock}>
@@ -690,24 +1014,24 @@ const styles = StyleSheet.create({
     paddingTop: space.md,
     paddingBottom: space.sm,
   },
-  avatarCircle: {
-    width: 96,
-    height: 96,
-    borderRadius: 48,
+  aliasRow: {
+    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    backgroundColor: colors.surfaceElevated,
-    borderWidth: 1,
-    borderColor: colors.border,
-    marginBottom: space.sm,
+    gap: space.sm,
+    paddingLeft: 32,
   },
   alias: {
     textAlign: 'center',
-    letterSpacing: -0.3,
+    letterSpacing: 1.2,
+    fontFamily: typography.fontFamilySemi,
+    color: colors.primary,
   },
-  aliasHint: {
-    textAlign: 'center',
-    marginTop: 2,
+  aliasGear: {
+    width: 32,
+    height: 32,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   fpTiny: {
     marginTop: space.xs,
@@ -726,6 +1050,32 @@ const styles = StyleSheet.create({
     borderLeftColor: colors.borderSubtle,
     marginLeft: 17,
     paddingVertical: space.xs,
+  },
+  defenseGroup: {
+    gap: space.sm,
+  },
+  defenseGroupHeader: {
+    gap: 2,
+    paddingTop: space.xs,
+  },
+  defenseGroupTitle: {
+    color: colors.textSecondary,
+    fontFamily: typography.fontFamilySemi,
+    textTransform: 'uppercase',
+    letterSpacing: 0.6,
+    fontSize: typography.micro,
+  },
+  defenseRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.sm,
+  },
+  defenseRowMain: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.sm,
+    minWidth: 0,
   },
   statusRow: {
     flexDirection: 'row',

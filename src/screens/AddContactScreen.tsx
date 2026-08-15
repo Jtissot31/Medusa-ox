@@ -21,13 +21,12 @@ import {
   UserPlus,
   X,
 } from '../components/icons/lucide';
-import { TgSearchBar } from '../components/shell';
-
 import {
   OxHeader,
   OxScreen,
   OxText,
 } from '../components/ui';
+import { SecureAliasField } from '../keyboard';
 import type { IdentityKeypair } from '../crypto/keygen';
 import { colors, radius, space, typography } from '../constants/theme';
 import {
@@ -52,12 +51,37 @@ import {
 } from '../services/contactService';
 import { syncIncomingFriendsToContactRequests } from '../friends/inbound';
 import { warmFriends } from '../friends/store';
+import { ingestRelayDeliveries } from '../services/relayIngest';
 
 type AddContactScreenProps = {
   identity: IdentityKeypair;
   onBack: () => void;
   onAccepted?: (conversationId: string) => void;
 };
+
+function contactSendErrorFr(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/vous-même/i.test(msg)) {
+    return 'Vous ne pouvez pas vous ajouter vous-même.';
+  }
+  if (/invalide/i.test(msg) && /alias/i.test(msg)) {
+    return 'Alias invalide. Saisissez les 6 chiffres (ex. OX-849-204).';
+  }
+  if (/introuvable/i.test(msg) && /alias/i.test(msg)) {
+    return 'Alias introuvable.';
+  }
+  if (/paus|fantôme|ghost/i.test(msg)) {
+    return 'Impossible d’envoyer la demande (mode fantôme / pause).';
+  }
+  if (
+    /websocket|relais|réseau|network|fetch|timeout|délai|accusé|connect/i.test(
+      msg,
+    )
+  ) {
+    return msg;
+  }
+  return msg.trim() || 'Impossible d’envoyer la demande.';
+}
 
 export function AddContactScreen({
   identity,
@@ -72,6 +96,7 @@ export function AddContactScreen({
   const [customDraft, setCustomDraft] = useState('');
   const [renameOpen, setRenameOpen] = useState(false);
   const [status, setStatus] = useState<string | null>(null);
+  const [statusTone, setStatusTone] = useState<'ok' | 'err'>('ok');
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -93,7 +118,7 @@ export function AddContactScreen({
     void (async () => {
       setLoading(true);
       try {
-        await warmContactService();
+        await warmContactService(identity);
         await warmFriends();
         await syncIncomingFriendsToContactRequests();
         if (!cancelled) {
@@ -101,6 +126,7 @@ export function AddContactScreen({
         }
         try {
           await ensureRelaySubscribed(identity);
+          await refreshAliasMailboxSubscription();
         } catch {
           /* send path surfaces errors */
         }
@@ -120,10 +146,21 @@ export function AddContactScreen({
         void reload();
       }
     });
+    const client = getRelayClient();
+    const unsubRelay = client.subscribe((ev) => {
+      if (ev.type === 'delivery') {
+        void ingestRelayDeliveries(identity, ev.blobs).then(() => {
+          if (!cancelled) {
+            void reload();
+          }
+        });
+      }
+    });
     return () => {
       cancelled = true;
       unsubAlias();
       unsubReq();
+      unsubRelay();
     };
   }, [identity, reload]);
 
@@ -150,10 +187,12 @@ export function AddContactScreen({
       await syncIncomingFriendsToContactRequests();
       const { incoming: inc } = await reload();
       if (inc.length === 0) {
+        setStatusTone('ok');
         setStatus(
           'Aucune demande en attente. Vérifiez que l’autre appareil et ce navigateur utilisent le même relais (npm run relay:start).',
         );
       } else {
+        setStatusTone('ok');
         setStatus(
           inc.length === 1
             ? '1 demande en attente.'
@@ -161,6 +200,7 @@ export function AddContactScreen({
         );
       }
     } catch (e) {
+      setStatusTone('err');
       setStatus(
         e instanceof Error
           ? e.message
@@ -172,16 +212,30 @@ export function AddContactScreen({
   };
 
   const onSend = async () => {
+    if (busy || refreshing) {
+      return;
+    }
+    const raw = aliasDraft.trim();
+    if (!raw) {
+      setStatusTone('err');
+      setStatus('Saisissez un alias OX- (ex. OX-849-204).');
+      return;
+    }
     setBusy(true);
     setStatus(null);
     try {
       await ensureRelaySubscribed(identity);
-      await sendContactRequestByAlias(identity, aliasDraft);
+      await refreshAliasMailboxSubscription();
+      await sendContactRequestByAlias(identity, raw);
       setAliasDraft('');
-      setStatus('Demande envoyée. Aucune confirmation en cas de refus.');
+      setStatusTone('ok');
+      setStatus(
+        'Demande envoyée. Si le destinataire est en ligne sur le même relais, elle apparaît sous Demandes.',
+      );
       await reload();
     } catch (e) {
-      setStatus(e instanceof Error ? e.message : String(e));
+      setStatusTone('err');
+      setStatus(contactSendErrorFr(e));
     } finally {
       setBusy(false);
     }
@@ -196,10 +250,12 @@ export function AddContactScreen({
         identity,
         id,
       );
+      setStatusTone('ok');
       setStatus('Contact accepté — canal chiffré prêt.');
       await reload();
       onAccepted?.(conversationId);
     } catch (e) {
+      setStatusTone('err');
       setStatus(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -214,6 +270,7 @@ export function AddContactScreen({
       await ignorePendingContactRequest(id);
       await reload();
     } catch (e) {
+      setStatusTone('err');
       setStatus(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -224,11 +281,13 @@ export function AddContactScreen({
     setBusy(true);
     setStatus(null);
     try {
-      const next = await regenerateAlias();
+      const next = await regenerateAlias(identity);
+      setStatusTone('ok');
       setStatus(
         `Nouvel alias ${next.alias} — l’ancien n’est plus joignable.`,
       );
     } catch (e) {
+      setStatusTone('err');
       setStatus(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -239,11 +298,13 @@ export function AddContactScreen({
     setBusy(true);
     setStatus(null);
     try {
-      const next = await setCustomAlias(customDraft);
+      const next = await setCustomAlias(customDraft, identity);
       setCustomDraft('');
       setRenameOpen(false);
+      setStatusTone('ok');
       setStatus(`Alias enregistré · ${next.alias}`);
     } catch (e) {
+      setStatusTone('err');
       setStatus(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
@@ -325,7 +386,8 @@ export function AddContactScreen({
             </View>
           </View>
           <OxText variant="caption" muted>
-            Le relais ne voit que l’empreinte aveugle.
+            Illisible pour le relais — impossible à identifier, décrypter ou
+            relier.
           </OxText>
 
           {renameOpen ? (
@@ -334,7 +396,7 @@ export function AddContactScreen({
                 style={styles.renameInput}
                 value={customDraft}
                 onChangeText={setCustomDraft}
-                placeholder="@MonAlias"
+                placeholder="OX-849-204"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
@@ -362,18 +424,31 @@ export function AddContactScreen({
         {/* —— Ajouter —— */}
         <View style={styles.section}>
           <Text style={styles.sectionLabel}>Ajouter</Text>
-          <TgSearchBar
+          <SecureAliasField
             value={aliasDraft}
-            onChangeText={setAliasDraft}
-            placeholder="Rechercher par alias"
+            onChangeText={(text) => {
+              setAliasDraft(text);
+              if (status) {
+                setStatus(null);
+              }
+            }}
+            placeholder="OX-849-204"
+            disabled={locked}
+            onSubmit={() => void onSend()}
+            onCadenceLock={() => {
+              setStatusTone('err');
+              setStatus(
+                'Saisie bloquée (cadence anormale). Réessayez plus lentement — votre coffre n’est pas effacé.',
+              );
+            }}
           />
           <Pressable
             style={({ pressed }) => [
               styles.primaryCta,
               pressed && styles.pressed,
-              (locked || !aliasDraft.trim()) && styles.disabled,
+              locked && styles.disabled,
             ]}
-            disabled={locked || !aliasDraft.trim()}
+            disabled={locked}
             onPress={() => void onSend()}
             accessibilityRole="button"
             accessibilityLabel="Envoyer une demande"
@@ -391,6 +466,18 @@ export function AddContactScreen({
               </>
             )}
           </Pressable>
+          {status ? (
+            <Pressable onPress={() => setStatus(null)}>
+              <Text
+                style={[
+                  styles.status,
+                  statusTone === 'err' ? styles.statusErr : styles.statusOk,
+                ]}
+              >
+                {status}
+              </Text>
+            </Pressable>
+          ) : null}
           {outgoing.length > 0 ? (
             <OxText variant="caption" muted>
               {outgoing.length} demande(s) envoyée(s) — en attente (sans
@@ -487,12 +574,6 @@ export function AddContactScreen({
             ))
           )}
         </View>
-
-        {status ? (
-          <Pressable onPress={() => setStatus(null)}>
-            <Text style={styles.status}>{status}</Text>
-          </Pressable>
-        ) : null}
       </ScrollView>
     </OxScreen>
   );
@@ -637,10 +718,15 @@ const styles = StyleSheet.create({
     fontFamily: typography.fontFamilyMedium,
   },
   status: {
-    color: colors.textSecondary,
     fontSize: typography.caption,
     fontFamily: typography.fontFamily,
     textAlign: 'center',
+  },
+  statusOk: {
+    color: colors.success,
+  },
+  statusErr: {
+    color: colors.danger,
   },
   pressed: {
     opacity: 0.72,

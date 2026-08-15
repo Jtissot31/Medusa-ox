@@ -1,4 +1,3 @@
-import * as Haptics from 'expo-haptics';
 import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Dimensions, Pressable, StyleSheet, Text, View } from 'react-native';
 
@@ -10,6 +9,7 @@ import {
   type LucideIcon,
 } from '../components/icons/lucide';
 import { colors, DARK_CANVAS, radius, space, typography } from '../constants/theme';
+import { safeImpactAsync } from './safeHaptics';
 
 const KEY_ICON_SIZE = 20;
 const KEY_ICON_STROKE = 2.25;
@@ -203,14 +203,22 @@ function KeyButton({
         if (disabled) {
           return;
         }
-        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
-        onPressIn();
+        try {
+          onPressIn();
+        } catch {
+          // ignore — never remount from key handler
+        }
+        safeImpactAsync();
       }}
       onLongPress={
         onLongPress && !disabled
           ? () => {
-              void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
-              onLongPress();
+              try {
+                onLongPress();
+              } catch {
+                // ignore
+              }
+              safeImpactAsync();
             }
           : undefined
       }

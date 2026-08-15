@@ -170,7 +170,7 @@ export function SecuritySettingsScreen({ onBack }: SecuritySettingsScreenProps) 
           <OxText variant="label">Code leurre</OxText>
           <OxText variant="caption" muted>
             Ouvre un coffre séparé avec un contenu plausible. L’interface reste
-            identique (Money coPilot).
+            identique (MEDUSA OX).
           </OxText>
           <OxText variant="caption">
             {status?.decoy ? 'Configuré' : 'Non configuré'}

@@ -76,7 +76,7 @@ export function SettingsScreen({
   const [prefs, setPrefs] = useState<SettingsPreferences>({
     locale: 'fr',
     notificationsEnabled: true,
-    biometricLockPreferred: true,
+    biometricLockPreferred: false,
   });
   const [biometrics, setBiometrics] = useState<BiometricCapability | null>(null);
   const [blocked, setBlocked] = useState<BlockedPeer[]>([]);
@@ -339,7 +339,11 @@ export function SettingsScreen({
             <View style={styles.expandBody}>
               <SettingsToggleRow
                 title={t.biometricLock}
-                meta={bioAvailable ? undefined : t.biometricUnavailable}
+                meta={
+                  bioAvailable
+                    ? 'Le coffre s’ouvre au PIN — biométrie non utilisée à l’ouverture'
+                    : t.biometricUnavailable
+                }
                 value={bioAvailable && prefs.biometricLockPreferred}
                 disabled={!bioAvailable}
                 onValueChange={onBiometricToggle}

@@ -1,9 +1,12 @@
 export type {
   AddMediaInput,
+  AddMediaResult,
   DecryptedMedia,
   MediaKind,
   MediaVaultItem,
   MediaVaultStats,
+  MetadataFlag,
+  VaultFolder,
 } from './mediaTypes';
 export {
   clearMediaVaultPreviewCache,
@@ -14,6 +17,19 @@ export {
   cachePreviewUri,
 } from './mediaVault';
 export type { MediaVaultRepository } from './mediaVault';
+export { importMediaToVault } from './mediaImport';
+export type { VaultImportProgress, VaultImportResult } from './mediaImport';
+export { VaultImportDispatcher } from './import/VaultImportDispatcher';
+export type {
+  VaultImportDispatchInput,
+  VaultImportDispatchResult,
+} from './import/VaultImportDispatcher';
+export {
+  detectVaultImportKind,
+  type VaultImportRoute,
+  type VaultDetectedFormat,
+} from './import/detectMediaKind';
+export { secureWipePath, secureWipePaths } from './sanitize/secureWipe';
 export {
   encodeVaultMediaMessage,
   messageBodyForDisplay,

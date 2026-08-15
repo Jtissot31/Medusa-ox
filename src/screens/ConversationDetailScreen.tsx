@@ -11,14 +11,12 @@ import {
   type NativeSyntheticEvent,
   type ViewStyle,
 } from 'react-native';
-import { FlatList, GestureDetector } from 'react-native-gesture-handler';
+import { FlatList } from 'react-native-gesture-handler';
 import { useSharedValue } from 'react-native-reanimated';
 import { Plus, QrCode, UserPlus } from '../components/icons/lucide';
 
 import {
-  armViewportRevealAtY,
   ChatViewportRevealContext,
-  createViewportRevealGesture,
   remaskViewportReveal,
   type ChatViewportRevealContextValue,
 } from '../components/chat';
@@ -42,21 +40,19 @@ import {
 import {
   getConversationRepository,
   normalizeDisplayName,
+  otherMembers,
   resolveConversationTitle,
   type Conversation,
   type SenderKeyRecord,
 } from '../conversations';
-import {
-  loadIdentity,
-  wipeIdentitySecrets,
-  type IdentityKeypair,
-} from '../crypto';
+import { type IdentityKeypair } from '../crypto';
 import {
   acceptFriendRequest,
   getCachedFriendStatus,
   refuseFriendRequest,
   sendFriendRequest,
   subscribeFriends,
+  warmFriends,
   type FriendRelationStatus,
 } from '../friends';
 import {
@@ -84,6 +80,7 @@ import {
   ensureCircuitAndConnect,
   getRelayClient,
   sendConversationMessage,
+  subscribeIngestFailures,
   type RelayConnectionState,
 } from '../network';
 import { ingestLiveCallSignal, ingestRelayDeliveries } from '../services';
@@ -92,7 +89,7 @@ import { messageBodyForDisplay } from '../vault';
 
 type ConversationDetailScreenProps = {
   conversationId: string;
-  myFingerprint: string;
+  identity: IdentityKeypair;
   onBack: () => void;
   onScanPeer: () => void;
   onAddMember: () => void;
@@ -112,18 +109,39 @@ type TimelineItem =
 
 const NEAR_BOTTOM_THRESHOLD = 100;
 
+function sendErrorFr(e: unknown): string {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (/handshake requis/i.test(msg)) {
+    return 'Handshake requis — le contact doit accepter la demande avant de discuter.';
+  }
+  if (/aucun correspondant|échange de clés/i.test(msg)) {
+    return 'Aucun correspondant — finalisez l’échange de clés.';
+  }
+  if (/désynchron|nouvel alias|coffre réinitialisé|session pq/i.test(msg)) {
+    return msg;
+  }
+  if (
+    /websocket|relais|réseau|network|fetch|timeout|délai|accusé|connect/i.test(
+      msg,
+    )
+  ) {
+    return msg;
+  }
+  return msg.trim() || 'Impossible d’envoyer le message.';
+}
+
 export function ConversationDetailScreen({
   conversationId,
-  myFingerprint,
+  identity,
   onBack,
   onScanPeer,
   onAddMember,
   onStartCall,
 }: ConversationDetailScreenProps) {
+  const myFingerprint = identity.fingerprint;
   const [conversation, setConversation] = useState<Conversation | null>(null);
   const [senderKeys, setSenderKeys] = useState<SenderKeyRecord[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [identity, setIdentity] = useState<IdentityKeypair | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [relayState, setRelayState] = useState<RelayConnectionState>('disconnected');
   const [sending, setSending] = useState(false);
@@ -136,64 +154,16 @@ export function ConversationDetailScreen({
   const initialScrollDoneRef = useRef(false);
   const lastScrollYRef = useRef(0);
 
-  /** Reveal only the message row under press Y; cancelled on scroll / move / release. */
+  /** Per-row hold-to-reveal; remask on scroll / global cancel. */
   const revealProgress = useSharedValue(0);
   const revealedMessageId = useSharedValue('');
-  const revealStartX = useSharedValue(0);
-  const revealStartY = useSharedValue(0);
-  const revealArmed = useSharedValue(0);
-  const revealEnabled = useSharedValue(1);
-  const bubbleRefsRef = useRef(new Map<string, View>());
-
-  const registerBubble = useCallback((id: string, view: View | null) => {
-    if (view) {
-      bubbleRefsRef.current.set(id, view);
-    } else {
-      bubbleRefsRef.current.delete(id);
-    }
-  }, []);
-
-  const onRevealPressY = useCallback(
-    (pressY: number) => {
-      armViewportRevealAtY(pressY, {
-        bubbleRefs: bubbleRefsRef.current,
-        armed: revealArmed,
-        revealedMessageId,
-        revealProgress,
-      });
-    },
-    [revealArmed, revealedMessageId, revealProgress],
-  );
-
-  const listRevealGesture = useMemo(
-    () =>
-      createViewportRevealGesture({
-        revealProgress,
-        revealedMessageId,
-        startX: revealStartX,
-        startY: revealStartY,
-        armed: revealArmed,
-        enabled: revealEnabled,
-        onPressY: onRevealPressY,
-      }),
-    [
-      revealProgress,
-      revealedMessageId,
-      revealStartX,
-      revealStartY,
-      revealArmed,
-      revealEnabled,
-      onRevealPressY,
-    ],
-  );
 
   const viewportReveal = useMemo<ChatViewportRevealContextValue>(
     () => ({
       revealedMessageId,
       revealProgress,
-      registerBubble,
     }),
-    [revealedMessageId, revealProgress, registerBubble],
+    [revealedMessageId, revealProgress],
   );
 
   const [menuOpen, setMenuOpen] = useState(false);
@@ -231,10 +201,9 @@ export function ConversationDetailScreen({
   }, []);
 
   const onListScrollBeginDrag = useCallback(() => {
-    revealArmed.value = 0;
     remaskViewportReveal(revealProgress, revealedMessageId);
     dismissSecureKeyboard();
-  }, [dismissSecureKeyboard, revealArmed, revealProgress, revealedMessageId]);
+  }, [dismissSecureKeyboard, revealProgress, revealedMessageId]);
 
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -259,24 +228,10 @@ export function ConversationDetailScreen({
   }, [scrollToBottom]);
 
   useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      const id = await loadIdentity();
-      if (cancelled) {
-        if (id) wipeIdentitySecrets(id);
-        return;
-      }
-      setIdentity(id);
-      if (id) {
-        void ensureCircuitAndConnect(id).catch(() => {
-          /* état relais affiché dans la bannière */
-        });
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, []);
+    void ensureCircuitAndConnect(identity).catch(() => {
+      /* état relais affiché dans la bannière */
+    });
+  }, [identity]);
 
   useEffect(() => {
     void reload();
@@ -288,6 +243,7 @@ export function ConversationDetailScreen({
   }, []);
 
   useEffect(() => {
+    void warmFriends();
     return subscribeFriends(() => setFriendVersion((v) => v + 1));
   }, []);
 
@@ -349,6 +305,18 @@ export function ConversationDetailScreen({
   }, [identity, conversationId, reload]);
 
   useEffect(() => {
+    return subscribeIngestFailures((failure) => {
+      if (
+        failure.conversationId &&
+        failure.conversationId !== conversationId
+      ) {
+        return;
+      }
+      setStatus(failure.messageFr);
+    });
+  }, [conversationId]);
+
+  useEffect(() => {
     if (!identity) {
       return;
     }
@@ -389,7 +357,7 @@ export function ConversationDetailScreen({
   }, [conversation?.id, conversationId, reload]);
 
   const onSend = async () => {
-    if (!identity || !draft.trim()) {
+    if (!draft.trim()) {
       return;
     }
     setSending(true);
@@ -411,6 +379,7 @@ export function ConversationDetailScreen({
       if (__DEV__) {
         console.warn('[send]', e);
       }
+      setStatus(sendErrorFr(e));
     } finally {
       setSending(false);
     }
@@ -471,9 +440,7 @@ export function ConversationDetailScreen({
     if (!reportOpen || !identity || !conversation) {
       return;
     }
-    const peer = conversation.members.find(
-      (m) => m.fingerprint !== identity.fingerprint,
-    );
+    const peer = otherMembers(conversation, identity.fingerprint)[0];
     if (!peer) {
       return;
     }
@@ -511,15 +478,16 @@ export function ConversationDetailScreen({
     );
   }
 
-  const peers = conversation.members.filter(
-    (m) => m.fingerprint !== myFingerprint,
-  );
-  const canSend = peers.length > 0;
+  const peers = otherMembers(conversation, myFingerprint);
   const peerFingerprint = peers[0]?.fingerprint ?? null;
   const friendStatus: FriendRelationStatus =
     conversation.kind === 'dm' && peerFingerprint
       ? getCachedFriendStatus(peerFingerprint)
       : 'none';
+  const canSend =
+    conversation.kind === 'group'
+      ? peers.length > 0
+      : peers.length > 0 && friendStatus === 'friends';
   // Re-render when friendship map changes.
   void friendVersion;
 
@@ -534,9 +502,6 @@ export function ConversationDetailScreen({
       : `${conversation.members.length} membres`;
 
   const onFriendAction = async (action: 'request' | 'accept' | 'refuse') => {
-    if (!identity) {
-      return;
-    }
     setFriendBusy(true);
     setStatus(null);
     try {
@@ -659,35 +624,35 @@ export function ConversationDetailScreen({
       ) : null}
 
       <ChatViewportRevealContext.Provider value={viewportReveal}>
-        <GestureDetector gesture={listRevealGesture}>
-          <FlatList
-            ref={listRef}
-            style={styles.flex}
-            data={timeline}
-            keyExtractor={(item) => item.key}
-            contentContainerStyle={styles.timeline}
-            onScroll={handleScroll}
-            onScrollBeginDrag={onListScrollBeginDrag}
-            scrollEventThrottle={16}
-            onContentSizeChange={handleContentSizeChange}
-            keyboardShouldPersistTaps="handled"
-            keyboardDismissMode="on-drag"
-            ListEmptyComponent={
-              <Text
-                selectable={false}
-                style={[styles.emptyThread, noSelectTextStyle]}
-              >
-                Aucun message local.
-              </Text>
+        <FlatList
+          ref={listRef}
+          style={styles.flex}
+          data={timeline}
+          keyExtractor={(item) => item.key}
+          contentContainerStyle={styles.timeline}
+          onScroll={handleScroll}
+          onScrollBeginDrag={onListScrollBeginDrag}
+          scrollEventThrottle={16}
+          onContentSizeChange={handleContentSizeChange}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+          ListEmptyComponent={
+            <Text
+              selectable={false}
+              style={[styles.emptyThread, noSelectTextStyle]}
+            >
+              Aucun message local.
+            </Text>
+          }
+          renderItem={({ item }) => {
+            if (item.type === 'date') {
+              return <TgDatePill label={item.label} />;
             }
-            renderItem={({ item }) => {
-              if (item.type === 'date') {
-                return <TgDatePill label={item.label} />;
-              }
-              const m = item.message;
-              const mine = m.direction === 'outbound';
-              const left = secondsUntilErase(m, now);
-              return (
+            const m = item.message;
+            const mine = m.direction === 'outbound';
+            const left = secondsUntilErase(m, now);
+            return (
+              <View style={styles.messageRow}>
                 <TgMessageBubble
                   messageId={m.id}
                   body={messageBodyForDisplay(m.body)}
@@ -699,16 +664,18 @@ export function ConversationDetailScreen({
                   deliveryStatus={mine ? m.deliveryStatus : null}
                   ephemeralLabel={left != null ? `${left}s` : null}
                 />
-              );
-            }}
-          />
-        </GestureDetector>
+              </View>
+            );
+          }}
+        />
       </ChatViewportRevealContext.Provider>
 
       {status ? <Text style={styles.status}>{status}</Text> : null}
       {!canSend ? (
         <Text style={styles.hintBar}>
-          Finalisez l’échange de clés pour envoyer.
+          {peers.length === 0
+            ? 'Finalisez l’échange de clés pour envoyer.'
+            : 'Acceptez la demande de contact pour discuter.'}
         </Text>
       ) : null}
 
@@ -966,8 +933,13 @@ const styles = StyleSheet.create({
   timeline: {
     paddingVertical: space.md,
     paddingBottom: space.lg,
-    gap: space.xs,
+    // No gap: inter-row spacing lives in message padding so hit bands abut
+    // (avoids presses between rows jumping to the neighbor below).
     flexGrow: 1,
+  },
+  messageRow: {
+    width: '100%',
+    alignSelf: 'stretch',
   },
   emptyThread: {
     color: colors.textMuted,

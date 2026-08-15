@@ -51,3 +51,8 @@ yarn-error.*
 # Temp/corrupt package backups
 package.json.*
 
+
+# Native module Gradle build outputs
+modules/tor-proxy/android/build/
+modules/**/build/
+

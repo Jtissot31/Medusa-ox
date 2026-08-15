@@ -22,6 +22,17 @@ type Extra = {
 const RELAY_PORT = 8787;
 const RELAY_WS_PATH = '/ws';
 
+/** Runtime override (signed migration / tests). Cleared on app restart. */
+let relayWsUrlOverride: string | null = null;
+
+export function setRelayWsUrlOverride(url: string | null): void {
+  relayWsUrlOverride = url?.trim() ? url.trim() : null;
+}
+
+export function getRelayWsUrlOverride(): string | null {
+  return relayWsUrlOverride;
+}
+
 function readExtra(): Extra {
   const extra = (Constants.expoConfig?.extra ?? {}) as Extra;
   return extra;
@@ -93,6 +104,9 @@ export const DEFAULT_RELAY_HTTP_URL = httpUrlForHost('127.0.0.1');
  * can reach the PC via LAN automatically.
  */
 export function getRelayWsUrl(): string {
+  if (relayWsUrlOverride) {
+    return relayWsUrlOverride;
+  }
   const fromExtra = readExtra().relayWsUrl?.trim();
   const explicitLan =
     fromExtra && fromExtra.length > 0 && !isLoopbackUrl(fromExtra)

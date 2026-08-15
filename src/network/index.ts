@@ -6,7 +6,9 @@ export {
   DEFAULT_RELAY_WS_URL,
   getRelayHttpUrl,
   getRelayWsUrl,
+  getRelayWsUrlOverride,
   relayConnectionHint,
+  setRelayWsUrlOverride,
 } from './config';
 export {
   buildCircuit,
@@ -31,8 +33,37 @@ export {
   ensureRelaySubscribed,
   ingestDeliveryBlobs,
   sendConversationMessage,
+  subscribeIngestFailures,
 } from './messaging';
+export type { IngestFailure } from './messaging';
+export {
+  bindPendingHybridToConversation,
+  ensurePendingHybridForRequest,
+  envelopeHasPqRatchet,
+  identityResyncMessageFr,
+  isUsableSessionInit,
+  pqRatchetRole,
+  prepareOutboundDmCrypto,
+  tryDecryptInboundPqDm,
+} from './pqDmSession';
+export {
+  ensureDecoyTrafficStarted,
+  isDecoyTrafficStarted,
+} from './decoyTraffic';
 export { getRelayClient, RelayWebSocketClient } from './websocket';
+export {
+  getOnionRouter,
+  OnionRouter,
+  parseMigrationSignal,
+  verifyMigrationSignal,
+  buildMigrationSignalPayload,
+  getActiveRelayWsUrl,
+} from './OnionRouter';
+export type {
+  OnionRouterEvent,
+  PendingOnionSend,
+  RelayMigrationSignal,
+} from './OnionRouter';
 export {
   defaultWagonKey,
   getObfuscatedTransport,

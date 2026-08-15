@@ -92,8 +92,11 @@ export function TgMessageBubble({
 
 const styles = StyleSheet.create({
   row: {
-    // Padding (not margin) so measureInWindow includes inter-bubble gaps in the hit band.
-    paddingVertical: space.xs,
+    // Padding (not margin/gap) so the full-width row owns vertical space between
+    // bubbles — opposite-side presses hit this row, not the neighbor below.
+    width: '100%',
+    alignSelf: 'stretch',
+    paddingVertical: space.sm,
     paddingHorizontal: space.lg,
   },
   rowOut: {

@@ -32,7 +32,10 @@ export function parseVaultMediaMessage(body: string): VaultMediaPayload | null {
     const parsed = JSON.parse(body.slice(VAULT_MEDIA_PREFIX.length)) as Partial<VaultMediaPayload>;
     if (
       !parsed ||
-      (parsed.kind !== 'image' && parsed.kind !== 'video' && parsed.kind !== 'file') ||
+      (parsed.kind !== 'image' &&
+        parsed.kind !== 'video' &&
+        parsed.kind !== 'audio' &&
+        parsed.kind !== 'file') ||
       typeof parsed.mimeType !== 'string' ||
       typeof parsed.dataBase64 !== 'string'
     ) {
@@ -57,6 +60,9 @@ export function vaultMediaDisplayLabel(payload: VaultMediaPayload): string {
   if (payload.kind === 'video') {
     return name ? `Vidéo · ${name}` : 'Vidéo';
   }
+  if (payload.kind === 'audio') {
+    return name ? `Audio · ${name}` : 'Audio';
+  }
   return name ? `Fichier · ${name}` : 'Fichier';
 }
 
@@ -73,6 +79,9 @@ export function messageBodyForDisplay(body: string): string {
       }
       if (parsed?.kind === 'video') {
         return 'Vidéo sécurisée';
+      }
+      if (parsed?.kind === 'audio') {
+        return 'Audio sécurisé';
       }
       if (parsed?.kind === 'file') {
         return 'Fichier sécurisé';

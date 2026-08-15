@@ -1,6 +1,6 @@
 /**
  * Analyse approfondie — audit code live (août 2026).
- * Honnêteté : Double Ratchet PQ = module parallèle, pas le chemin DM de production.
+ * Honnêteté : Double Ratchet PQ = chemin DM live (messaging.ts), dmCrypto en repli migration.
  */
 import { useState, type ReactNode } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
@@ -44,9 +44,9 @@ const EVAL_MODES: { id: EvalMode; label: string }[] = [
 
 const HERO_BY_MODE: Record<EvalMode, string> = {
   current:
-    'Audit code live : DMs = Phase 3 dmCrypto (X25519 ECDH → HKDF époques → AES-256-GCM). Le Double Ratchet hybride PQ (X25519 + ML-KEM-768) existe, tests OK, hors messaging.ts. Alias OX- HMAC-SHA256, Ghost Mode, oignon 3 hops dans un process Fastify, Train & wagons, OXMEDIA:2, hold-to-reveal. Pas Signal, pas Tor Browser, pas d’anonymat 100 %.',
+    'Audit code live : DMs = Double Ratchet hybride PQ (X25519 + ML-KEM-768) via messaging.ts ; dmCrypto Phase 3 en repli migration. Alias OX- HMAC-SHA256, Ghost Mode, oignon 3 hops dans un process Fastify, Train & wagons, OXMEDIA:2, hold-to-reveal. Pas Signal, pas Tor Browser, pas d’anonymat 100 %.',
   hardened:
-    'Même pile crypto après prebuild (SQLCipher, FLAG_SECURE, SecureStore HW, VoIP média, Orbot optionnel). Inchangé sans câblage : PQ ratchet hors chat, PFS faible, oignon ≠ Tor, HMAC d’alias, ICE « all », forensics / OS hostile hors scope.',
+    'Même pile crypto après prebuild (SQLCipher, FLAG_SECURE, SecureStore HW, VoIP média, Orbot optionnel). PQ ratchet déjà sur le chat ; oignon ≠ Tor, HMAC d’alias, ICE « all », forensics / OS hostile hors scope.',
 };
 
 type ProtocolRow = {
@@ -67,20 +67,20 @@ const PROTOCOLS: ProtocolRow[] = [
     noteHardened: 'Actif — ↑ m/t Argon2 natif (P1) + seed SecureStore HW',
   },
   {
-    name: 'X25519 + AES-256-GCM (DM live)',
-    tech: 'ECDH → HKDF MEDUSA-OX-DM-ROOT-v1 · époques · AES-GCM nonce 12 · dmCrypto.ts',
+    name: 'X25519 + AES-256-GCM (bootstrap / oignon)',
+    tech: 'ECDH → HKDF MEDUSA-OX-DM-ROOT-v1 · époques · AES-GCM · dmCrypto.ts (repli)',
     plain:
-      'Chemin production des messages privés : accord X25519, racine liée à l’identité + conversationId, clés d’époque, AES-256-GCM. messaging.ts appelle encryptDmPayload / decryptDmPayload — pas le ratchet PQ.',
-    noteCurrent: 'E2EE réel — PFS faible (époques gardées) · PQ non câblé',
-    noteHardened: 'Même dmCrypto — brancher le ratchet = P1.1 (breaking)',
+      'Racine DM legacy + époques : oignon, groupes, et migration tant que le peer n’a pas échangé session_init hybrides. Les DM établis passent par le Double Ratchet PQ.',
+    noteCurrent: 'Actif en repli migration · oignon / groupes',
+    noteHardened: 'Toujours disponible — ratchet = chemin préféré',
   },
   {
-    name: 'Double Ratchet hybride PQ (module)',
-    tech: 'pq-double-ratchet-v1 · X25519 + ML-KEM-768 · hors messaging.ts',
+    name: 'Double Ratchet hybride PQ (DM live)',
+    tech: 'pq-double-ratchet-v1 · X25519 + ML-KEM-768 · messaging.ts',
     plain:
-      'Module parallèle : combiner HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768), chaînes send/recv, skipped keys (max 1000, 7 j), AES-GCM ou XChaCha20, wipeState. Hooks encryptPqRatchetDm / decryptPqRatchetDm / isPqRatchetEnvelope. Tests __tests__/pq-double-ratchet.test.ts. Ce n’est pas X3DH + Double Ratchet Signal.',
-    noteCurrent: 'Parallèle — présent + tests · non utilisé pour les DM 1-1 live',
-    noteHardened: 'Toujours opt-in — prebuild ne le câble pas tout seul',
+      'Chemin production des DM 1-1 : combiner HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768), chaînes send/recv, skipped keys (max 1000, 7 j), AES-GCM ou XChaCha20, wipeState. encryptPqRatchetDm / decryptPqRatchetDm. Init à l’acceptation d’ami. Ce n’est pas X3DH + Double Ratchet Signal.',
+    noteCurrent: 'Actif — câblé aux DM 1-1 live',
+    noteHardened: 'Actif — SecureStore + wipe duress',
   },
   {
     name: 'Sender Keys (groupes)',
@@ -94,8 +94,8 @@ const PROTOCOLS: ProtocolRow[] = [
     name: 'Oignon 3 hops (WebSocket)',
     tech: '3× (X25519 éphémère + HKDF ONION + AES-GCM) · ox-entry/middle/exit · ≠ Tor',
     plain:
-      'Trois enveloppes sur le trajet. En pratique le relais Fastify unwrap les 3 hops dans un seul process (processOnionCircuit). Seeds de hop souvent SHA-256("MEDUSA-OX-RELAY-…") publics. Ce n’est pas Tor.',
-    noteCurrent: 'Actif — simulation / souvent un seul process',
+      'Trois enveloppes sur le trajet. Dans ce dépôt, le relais Fastify unwrap toujours les 3 hops dans un seul process (processOnionCircuit) — pas de multi-nœud. Seeds de hop souvent SHA-256("MEDUSA-OX-RELAY-…") publics. Ce n’est pas Tor.',
+    noteCurrent: 'Actif — unwrap in-process (un seul Fastify)',
     noteHardened: 'Multi-host + clés non dérivables + wss (P0/P1) — toujours ≠ Tor',
   },
   {
@@ -124,34 +124,34 @@ const PROTOCOLS: ProtocolRow[] = [
   },
   {
     name: 'Mode fantôme (Ghost Mode)',
-    tech: 'Statut PAUSED · client unsub mailbox · isAliasMailboxActive non câblé au forward',
+    tech: 'Statut PAUSED · client unsub · isAliasMailboxActive drop enqueue (ACK sans fuite)',
     plain:
-      'Coupe les nouvelles demandes côté UI (plus de subscribe alias). Ce n’est pas une disparition réseau : le WebSocket peut rester ouvert. Le relais n’ignore pas encore les livraisons oignon vers un index PAUSED — des blobs peuvent s’accumuler.',
-    noteCurrent: 'Actif côté client · trou relais (enqueue possible)',
-    noteHardened: 'Brancher isAliasMailboxActive sur onion_forward (P0)',
+      'Coupe les nouvelles demandes : unsub client + relais n’enfile plus vers un index PAUSED (ACK oignon quand même pour ne pas distinguer paused vs absent). Ce n’est pas une disparition réseau : le WebSocket peut rester ouvert.',
+    noteCurrent: 'Actif — client + relais (drop enqueue)',
+    noteHardened: 'Identique · WS / métadonnées toujours visibles',
   },
   {
     name: 'Demandes d’ami / mailbox aveugle',
-    tech: 'Onion → mailbox HMAC · subscribe fingerprint sans preuve Ed25519',
+    tech: 'Onion → mailbox HMAC · sendOnionAwaitAck (ping/retry) · subscribe sans preuve Ed25519',
     plain:
-      'La demande part vers une boîte HMAC, pas une IP. Acceptation = échange X25519 + racine DM. Subscribe mailbox sans signature : un tiers qui connaît l’empreinte peut observer timing / volume.',
-    noteCurrent: 'Actif — pending + handshake · subscribe non authentifié',
+      'La demande part vers une boîte HMAC, pas une IP. Acceptation = échange clés + init ratchet PQ. forward_ack obligatoire côté client (reconnect si silence). Subscribe mailbox sans signature : un tiers qui connaît l’empreinte peut observer timing / volume.',
+    noteCurrent: 'Actif — ACK durci · subscribe non authentifié',
     noteHardened: 'Auth subscribe Ed25519 (P0.1)',
   },
   {
-    name: 'OXMEDIA:2',
-    tech: 'Strip métadonnées · chunks AES-GCM · clés dans le chat E2EE',
+    name: 'OXMEDIA:2 + coffre médias',
+    tech: 'Strip chat · VaultImportDispatcher always-on fail-closed · AES-GCM',
     plain:
-      'Photos : EXIF purgé, fichier chiffré à part, clés seulement dans le message. Vidéo / DOCX : best-effort, pas de ffmpeg. Legacy OXMEDIA:1 encore lu.',
-    noteCurrent: 'Actif — v2 (+ legacy v1)',
+      'Chat : EXIF/strip → chunks AES-GCM → clés dans le message. Coffre : sanitize toujours ON (pas de toggle) + assertFailClosed → seal. Vidéo = remux atomes (pas ffmpeg). Legacy OXMEDIA:1 encore lu.',
+    noteCurrent: 'Actif — strip vault always-on',
     noteHardened: 'Même pipeline · vault média SQL possible en natif',
   },
   {
     name: 'SQLCipher + SecureStore + Vault PIN',
-    tech: 'useSQLCipher · Keychain/Keystore · PBKDF2 wrap 3 slots opaques',
+    tech: 'Argon2id PIN v2 · word guard 3/12 · wipe@5 · pavé embrouillé',
     plain:
-      'Coffre disque + secrets OS + PIN principal / leurre / contrainte — seulement quand le binaire le permet. Web / Expo Go : SQLCipher refusé. PIN contrainte = purge. Shake-to-wipe optionnel (pas web).',
-    noteCurrent: 'Web/Expo Go : SQLCipher refusé · web SecureStore=localStorage',
+      'Coffre disque + secrets OS + PIN principal / leurre / contrainte — seulement quand le binaire le permet. Unlock = PIN + mots. KDF Argon2id (legacy PBKDF2 lu). Wipe EmergencyWipe à 5 échecs. Web / Expo Go : SQLCipher refusé.',
+    noteCurrent: 'Actif Argon2/wipe@5 · SQLCipher web/Go refusé',
     noteHardened: 'Prebuild : SQLCipher + Keystore + leurre DB actifs',
   },
   {
@@ -183,30 +183,30 @@ const RATCHET: RatchetRow[] = [
   {
     title: 'Chemin live (ce que tes DM font vraiment)',
     body:
-      'src/network/messaging.ts → encryptDmForSend → encryptDmPayload (dmCrypto.ts). Racine = X25519 ECDH + HKDF MEDUSA-OX-DM-ROOT-v1. Époque = HKDF(root, epoch:N). Aucun import de encryptPqRatchetDm, decryptPqRatchetDm, isPqRatchetEnvelope. EmergencyWipe peut zéroïser un état ratchet s’il existait — le chat n’en crée pas.',
-    current: 'Statut : parallèle / non câblé',
-    hardened: 'Prebuild ne change rien — il faut brancher messaging.ts (P1.1)',
+      'src/network/messaging.ts → prepareOutboundDmCrypto / tryDecryptInboundPqDm → encryptPqRatchetDm / decryptPqRatchetDm. Wire pq-double-ratchet-v1 sur l’enveloppe. dmCrypto (époques) reste en repli migration si le peer n’a pas encore échangé session_init. Init ratchet à l’acceptation d’ami. EmergencyWipe / duress zéroïse les sessions indexées.',
+    current: 'Statut : actif — câblé aux DM live',
+    hardened: 'Actif — SecureStore HW + wipe duress',
   },
   {
-    title: 'Architecture du module (s’il était branché)',
+    title: 'Architecture (chemin production)',
     body:
       'src/crypto/pq-double-ratchet/ : KEX hybride éphémère X25519 + encapsulation ML-KEM-768. Combiner : Combined_Secret = HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768). Puis deriveRootAndChainKeys → chaînes send/recv (HKDF MESSAGE / NEXT). Wire pq-double-ratchet-v1 : session_init puis message { n, pn, header, body }. Cipher AES-GCM ou XChaCha20-Poly1305.',
-    current: 'Code + 4 tests unitaires — pas d’envoi réseau',
-    hardened: 'Câbler = breaking protocol (enveloppes incompatibles dmCrypto)',
+    current: 'Code + tests + envoi réseau via messaging.ts',
+    hardened: 'Même wire — pas un faux X3DH Signal',
   },
   {
-    title: 'Ce que le ratchet corrigerait',
+    title: 'Ce que le ratchet apporte',
     body:
       'PFS plus forte : un compromis d’une clé de message / chaîne ne rejoue pas tout l’historique. Post-compromise security partielle via DH ratchet + ML-KEM. Skipped keys (max 1000, TTL 7 j) pour messages hors-ordre. wipeState pour purge locale. Résistance quantique sur le KEX hybride (ML-KEM-768) — pas une magie contre un relais qui voit les métadonnées.',
-    current: 'Aujourd’hui : racine re-dérivable si l’identité X25519 fuit',
-    hardened: 'Après câblage : P1.1 réel — toujours pas Signal X3DH',
+    current: 'Actif sur sessions établies / migrées',
+    hardened: 'Toujours pas Signal X3DH',
   },
   {
     title: 'Ce que le ratchet ne corrige pas',
     body:
       'Oignon in-process, HMAC d’alias, seal = f(alias), subscribe mailbox sans preuve, reports plaintext, ICE all, Train clé publique, Tor absent, SQLCipher web/Go, FLAG_SECURE vs caméra, malware / RAM dump. Ce n’est pas X3DH + Signed PreKeys. Les groupes restent Sender Keys.',
-    current: 'Ne pas vendre « on a Signal / Double Ratchet live »',
-    hardened: 'Même limite — un module câblé ≠ anonymat Tor-grade',
+    current: 'Ne pas vendre « on a Signal Protocol »',
+    hardened: 'Même limite — ratchet live ≠ anonymat Tor-grade',
   },
 ];
 
@@ -239,9 +239,9 @@ const FLAWS: FlawRow[] = [
     title: 'PFS faible / keyring d’époques',
     domain: 'Crypto',
     body:
-      'Racine DM = f(identité longue durée, conversationId). Compromis x25519 ⇒ re-dérivation. ~64 époques gardées localement pour relire l’historique. ≠ Double Ratchet. Le module PQ existe mais n’est pas sur ce chemin.',
-    current: 'Rotation ≠ forward secrecy forte',
-    hardened: 'P1.1 câbler ratchet + P1.2 ne plus garder N époques',
+      'Racine DM legacy = f(identité longue durée, conversationId) — encore utilisée pour migration / oignon. Les DM établis utilisent le Double Ratchet PQ (PFS par chaîne). ~64 époques dmCrypto peuvent rester pour relire l’historique pré-migration.',
+    current: 'Partiel — ratchet live · legacy encore présent',
+    hardened: 'P1.1 durcir migration + P1.2 ne plus garder N époques',
   },
   {
     title: 'HMAC d’alias : sel de protocole, pas par user',
@@ -252,12 +252,12 @@ const FLAWS: FlawRow[] = [
     hardened: 'P0.4 seal via ECDH publié sous l’index',
   },
   {
-    title: 'Ghost Mode incomplet côté relais',
+    title: 'Ghost Mode : pas une disparition',
     domain: 'Relais',
     body:
-      'PAUSED désabonne le client. isAliasMailboxActive n’est pas branché sur onion_forward : les blobs peuvent encore s’enfiler dans la mailbox in-memory.',
-    current: 'UI pause ≠ drop relais',
-    hardened: 'Refuser / drop livraisons vers index PAUSED',
+      'PAUSED unsub client + drop enqueue relais (ACK sans distinction). Le WebSocket / fingerprint / timing peuvent rester visibles — ce n’est pas un kill-switch réseau.',
+    current: 'Drop enqueue OK · présence WS possible',
+    hardened: 'Network-kill / Orbot optionnels — jamais « invisible »',
   },
   {
     title: 'Train & wagons : clé partagée + timing',
@@ -374,28 +374,28 @@ const SOLUTIONS: SolutionRow[] = [
   {
     id: 'P0.5',
     priority: 'P0',
-    title: 'Honnêteté Expo Go + Ghost Mode relais',
-    gap: 'User confond Go et natif ; PAUSED n’arrête pas onion_forward',
+    title: 'Honnêteté Expo Go + claims UI',
+    gap: 'User confond Go et natif ; docs peuvent sur-vendre',
     action:
-      'Bannière vault ; CTA prebuild. Brancher isAliasMailboxActive sur la livraison oignon.',
+      'Bannière vault ; CTA prebuild. Aligner README / Protocoles / Analyse sur messaging.ts + VaultImportDispatcher (déjà fait pour PQ / Ghost Mode).',
     needsNative: true,
   },
   {
     id: 'P0.6',
     priority: 'P0',
-    title: 'Aligner goldenRules / claims UI',
-    gap: 'Docs ou strings qui sur-vendent Enclave / Signal / ratchet live',
+    title: 'Aligner goldenRules / marketing restant',
+    gap: 'Strings qui sur-vendent Enclave / Signal Protocol / Tor-grade',
     action:
-      'Source de vérité = messaging.ts + dmCrypto. Le module PQ se liste comme parallèle.',
+      'Source de vérité = messaging.ts + pq-double-ratchet. Dire « Double Ratchet PQ actif », pas « Signal Protocol ».',
     needsNative: false,
   },
   {
     id: 'P1.1',
     priority: 'P1',
-    title: 'Câbler le Double Ratchet PQ aux DM',
-    gap: 'PFS faible post-compromise ; module déjà écrit',
+    title: 'Durcir la migration dmCrypto → PQ',
+    gap: 'Sessions legacy / peers sans session_init restent un temps en dmCrypto',
     action:
-      'messaging.ts : enveloppe pq-double-ratchet-v1 via encryptPqRatchetDm / decryptPqRatchetDm. Breaking. Pas un faux X3DH Signal.',
+      'Forcer re-handshake ou timeout migration ; auditer enveloppes mixtes. Pas un faux X3DH Signal.',
     needsNative: false,
   },
   {
@@ -544,10 +544,10 @@ const MATRIX: MatrixRow[] = [
   },
   {
     attack: 'Compromis identité longue durée',
-    current: 'non',
-    currentDetail: 'Racines DM re-dérivables · ratchet hors chat',
-    hardened: 'propose',
-    hardenedDetail: 'Câbler PQ Double Ratchet P1.1',
+    current: 'partiel',
+    currentDetail: 'PQ ratchet actif · racine legacy encore utile migration',
+    hardened: 'partiel',
+    hardenedDetail: 'Durcir migration P1.1 + moins d’époques P1.2',
     proposed: 'Signal/MLS P2.1 si rewrite complet',
   },
   {
@@ -681,7 +681,7 @@ export function SecurityDeepAnalysisScreen({
         <Collapsible
           icon={Layers}
           title="1 · Systèmes & protocoles"
-          subtitle="Réels uniquement — live vs module parallèle"
+          subtitle="Réels uniquement — live = PQ ratchet"
           open={open.protocols}
           onToggle={() => toggle('protocols')}
         >
@@ -707,7 +707,7 @@ export function SecurityDeepAnalysisScreen({
         <Collapsible
           icon={RefreshCw}
           title="2 · Double Ratchet PQ"
-          subtitle="Architecture du module vs DM live (dmCrypto)"
+          subtitle="Architecture + chemin DM live (messaging.ts)"
           open={open.ratchet}
           onToggle={() => toggle('ratchet')}
         >
@@ -762,7 +762,7 @@ export function SecurityDeepAnalysisScreen({
         <Collapsible
           icon={KeyRound}
           title="4 · Solutions concrètes"
-          subtitle="P0 / P1 / P2 — le ratchet PQ est déjà écrit, pas branché"
+          subtitle="P0 / P1 / P2 — PQ déjà live ; durcir le reste"
           open={open.solutions}
           onToggle={() => toggle('solutions')}
         >
@@ -808,7 +808,7 @@ export function SecurityDeepAnalysisScreen({
           <View style={[styles.itemBlock, styles.divider]}>
             <OxText variant="caption" muted>
               Commandes natif : npx expo prebuild && npx expo run:android|ios —
-              n’achète ni Tor, ni Signal Protocol, ni le câblage du ratchet PQ.
+              n’achète ni Tor-grade, ni Signal Protocol (X3DH). Le ratchet PQ est déjà sur les DM.
             </OxText>
           </View>
         </Collapsible>

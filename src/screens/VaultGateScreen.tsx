@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
-import { Platform, StyleSheet, View } from 'react-native';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, StyleSheet, View } from 'react-native';
 
 import {
-  OxButton,
   OxCard,
   OxScreen,
   OxStatusDot,
@@ -35,20 +34,19 @@ import { clearActiveCircuit, getRelayClient } from '../network';
 import { VisualProtectionOverlay } from '../components/chat';
 import { useVisualProtection } from '../hooks/useVisualProtection';
 import { AppSwitcherMask, useScreenSecurity } from '../security';
+import { ensureNetworkKillWatch } from '../security/networkKillSwitch';
+import { loadDefensePreferences } from '../security/defensePreferences';
 import {
   openVaultDatabase,
   seedDecoyContentIfNeeded,
 } from '../services/database/dbManager';
-import { isVaultPinConfigured } from '../services/security/securityVault';
+import { reconcileVaultGate } from '../services/security/securityVault';
 import {
-  authenticateUnlock,
-  describeBiometrics,
-  getBiometricCapability,
   isSessionUnlocked,
+  lockVaultSession,
   markSessionUnlocked,
   openEncryptedDb,
   subscribeVaultSession,
-  type BiometricCapability,
   type EncryptedDb,
 } from '../storage';
 import {
@@ -57,17 +55,26 @@ import {
   initSqlMediaVault,
 } from '../vault';
 import { colors, radius, space } from '../constants/theme';
+import {
+  VAULT_CONFIG_READ_MESSAGE,
+  VAULT_GATE_RECONCILE_TIMEOUT_MS,
+  VAULT_OPEN_TIMEOUT_MESSAGE,
+  VAULT_UNLOCK_OPEN_TIMEOUT_MS,
+  withTimeout,
+} from '../utils/withTimeout';
 
 import { IdentitySetupPanel } from './IdentitySetupPanel';
 import { LockScreen, type LockScreenUnlock } from './LockScreen';
+import { PinSetupScreen, type PinSetupUnlock } from './PinSetupScreen';
+import { VaultErrorBoundary } from './VaultErrorBoundary';
 import { VaultOpenPanel } from './VaultOpenPanel';
+import { WordGuardSetupScreen } from './WordGuardSetupScreen';
 
-type VaultStatus = 'locked' | 'unlocking' | 'open' | 'failed';
+type VaultStatus = 'locked' | 'unlocking' | 'open';
 
 export function VaultGateScreen() {
   const screen = useScreenSecurity();
   const visual = useVisualProtection();
-  const [biometrics, setBiometrics] = useState<BiometricCapability | null>(null);
   const [vault, setVault] = useState<VaultStatus>('locked');
   const [dbStatus, setDbStatus] = useState<EncryptedDb | null>(null);
   const [vaultBackend, setVaultBackend] = useState<VaultBackend>('memory');
@@ -75,15 +82,54 @@ export function VaultGateScreen() {
   const [fingerprint, setFingerprint] = useState<string | null>(null);
   const [needsIdentity, setNeedsIdentity] = useState(false);
   const [pinGate, setPinGate] = useState<boolean | null>(null);
+  const [wordGate, setWordGate] = useState<boolean | null>(null);
   const [pinGateEpoch, setPinGateEpoch] = useState(0);
+  const pendingSetupUnlockRef = useRef<PinSetupUnlock | null>(null);
+  /** Locks PinSetup → WordGuard so a late reconcile cannot clobber the transition. */
+  const awaitingWordGuardRef = useRef(false);
 
   useEffect(() => {
-    void getBiometricCapability().then(setBiometrics);
     void initIap();
+    void loadDefensePreferences();
+    ensureNetworkKillWatch();
   }, []);
 
   useEffect(() => {
-    void isVaultPinConfigured().then(setPinGate);
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { pinConfigured, wordConfigured } = await withTimeout(
+          reconcileVaultGate(),
+          VAULT_GATE_RECONCILE_TIMEOUT_MS,
+          VAULT_CONFIG_READ_MESSAGE,
+        );
+        if (cancelled) return;
+        // Mid first-run: never overwrite WordGuard hand-off with stale reconcile.
+        if (awaitingWordGuardRef.current) {
+          setPinGate(true);
+          setWordGate(false);
+          return;
+        }
+        setError(null);
+        setPinGate(pinConfigured);
+        setWordGate(wordConfigured);
+      } catch {
+        // SecureStore hang / outer budget — never brick on LockScreen.
+        // Fall through to PinSetup with reset affordance.
+        if (cancelled) return;
+        if (awaitingWordGuardRef.current) {
+          setPinGate(true);
+          setWordGate(false);
+          return;
+        }
+        setPinGate(false);
+        setWordGate(false);
+        setError(VAULT_CONFIG_READ_MESSAGE);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [pinGateEpoch]);
 
   const onSessionLocked = useCallback(() => {
@@ -98,6 +144,8 @@ export function VaultGateScreen() {
     setDbStatus(null);
     setVault('locked');
     setError('Session verrouillée (cadence / injection). Déverrouillez à nouveau.');
+    setPinGate(null);
+    setWordGate(null);
     setPinGateEpoch((n) => n + 1);
   }, []);
 
@@ -114,17 +162,46 @@ export function VaultGateScreen() {
         setDbStatus(null);
         setVault('locked');
         setError(null);
+        setPinGate(null);
+        setWordGate(null);
         setPinGateEpoch((n) => n + 1);
       }
     });
   }, [vault]);
+
+  const returnToLockedGate = useCallback((message?: string | null) => {
+    lockVaultSession();
+    stopEphemeralJanitor();
+    clearMediaVaultPreviewCache();
+    setFingerprint(null);
+    setNeedsIdentity(false);
+    setDbStatus(null);
+    setVault('locked');
+    setError(message ?? null);
+    // Force loading → re-reconcile so we never stick on LockScreen with a
+    // stale « configuration du coffre » banner while SecureStore is sick.
+    setPinGate(null);
+    setWordGate(null);
+    setPinGateEpoch((n) => n + 1);
+  }, []);
+
+  // Hard fail-safe: never leave vault === 'unlocking' forever.
+  useEffect(() => {
+    if (vault !== 'unlocking') {
+      return;
+    }
+    const id = setTimeout(() => {
+      returnToLockedGate(VAULT_OPEN_TIMEOUT_MESSAGE);
+    }, VAULT_UNLOCK_OPEN_TIMEOUT_MS);
+    return () => clearTimeout(id);
+  }, [vault, returnToLockedGate]);
 
   const openReposAfterAuth = useCallback(
     async (opts: {
       profile: 'main' | 'decoy';
       wrapKeyHex?: string;
       identitySeedHex?: string;
-    }) => {
+    }): Promise<{ ok: true } | { ok: false; error: string }> => {
       clearSessionLock();
 
       let db: EncryptedDb;
@@ -138,9 +215,7 @@ export function VaultGateScreen() {
 
       setDbStatus(db);
       if (!db.ok && db.reason !== 'expo-go' && db.reason !== 'web') {
-        setVault('failed');
-        setError(db.message);
-        return;
+        return { ok: false, error: db.message };
       }
 
       if (db.ok) {
@@ -166,9 +241,7 @@ export function VaultGateScreen() {
         try {
           const identity = await loadIdentity();
           if (!identity) {
-            setVault('failed');
-            setError('Profil indisponible.');
-            return;
+            return { ok: false, error: 'Profil indisponible.' };
           }
           const fp = identity.fingerprint;
           wipeIdentitySecrets(identity);
@@ -178,11 +251,13 @@ export function VaultGateScreen() {
           setFingerprint(fp);
           setNeedsIdentity(false);
           setVault('open');
+          return { ok: true };
         } catch (e) {
-          setVault('failed');
-          setError(e instanceof Error ? e.message : String(e));
+          return {
+            ok: false,
+            error: e instanceof Error ? e.message : String(e),
+          };
         }
-        return;
       }
 
       const identityExists = await hasStoredIdentity();
@@ -192,11 +267,11 @@ export function VaultGateScreen() {
           if (!hydrated) {
             const fp = await readNetworkFingerprint();
             if (fp) {
-              setVault('failed');
-              setError(
-                'Impossible de charger la clé d’identité. Réessayez de déverrouiller.',
-              );
-              return;
+              return {
+                ok: false,
+                error:
+                  'Impossible de charger la clé d’identité. Réessayez de déverrouiller.',
+              };
             }
             setFingerprint(null);
             setNeedsIdentity(true);
@@ -205,9 +280,10 @@ export function VaultGateScreen() {
             setNeedsIdentity(false);
           }
         } catch (e) {
-          setVault('failed');
-          setError(e instanceof Error ? e.message : String(e));
-          return;
+          return {
+            ok: false,
+            error: e instanceof Error ? e.message : String(e),
+          };
         }
       } else {
         setFingerprint(null);
@@ -215,68 +291,118 @@ export function VaultGateScreen() {
       }
 
       setVault('open');
+      return { ok: true };
     },
     [],
   );
 
-  const unlockBiometric = useCallback(async () => {
-    setError(null);
-    setVault('unlocking');
-    clearSessionLock();
-
-    const auth = await authenticateUnlock('Déverrouiller le coffre MEDUSA OX');
-    if (!auth.ok) {
-      setVault('locked');
-      setError(auth.error);
-      return;
-    }
-
-    await openReposAfterAuth({ profile: 'main' });
-  }, [openReposAfterAuth]);
-
   const onPinUnlocked = useCallback(
-    async (result: LockScreenUnlock) => {
-      if (result.mode === 'purged') {
-        setFingerprint(null);
-        setNeedsIdentity(false);
-        setDbStatus(null);
-        setVault('locked');
-        setError(null);
+    async (result: LockScreenUnlock | PinSetupUnlock) => {
+      if ('mode' in result && result.mode === 'purged') {
+        awaitingWordGuardRef.current = false;
+        pendingSetupUnlockRef.current = null;
         setPinGate(false);
-        setPinGateEpoch((n) => n + 1);
+        setWordGate(false);
+        returnToLockedGate(null);
         return;
       }
 
       setError(null);
       setVault('unlocking');
       markSessionUnlocked();
-      await openReposAfterAuth({
-        profile: result.mode === 'decoy' ? 'decoy' : 'main',
-        wrapKeyHex: result.wrapKeyHex,
-        identitySeedHex: result.identitySeedHex,
-      });
+      try {
+        // Hard cap: never leave UI on vault === 'unlocking' forever
+        // (SecureStore / SQLCipher / identity hydrate hangs on some Androids).
+        const opened = await withTimeout(
+          openReposAfterAuth({
+            profile: result.mode === 'decoy' ? 'decoy' : 'main',
+            wrapKeyHex: result.wrapKeyHex,
+            identitySeedHex: result.identitySeedHex,
+          }),
+          VAULT_UNLOCK_OPEN_TIMEOUT_MS,
+          VAULT_OPEN_TIMEOUT_MESSAGE,
+        );
+        if (!opened.ok) {
+          returnToLockedGate(opened.error);
+        }
+      } catch (e) {
+        returnToLockedGate(e instanceof Error ? e.message : String(e));
+      }
     },
-    [openReposAfterAuth],
+    [openReposAfterAuth, returnToLockedGate],
   );
+
+  const onVaultGateReset = useCallback(() => {
+    awaitingWordGuardRef.current = false;
+    pendingSetupUnlockRef.current = null;
+    setVault('locked');
+    setError(null);
+    setPinGate(false);
+    setWordGate(false);
+    setPinGateEpoch((n) => n + 1);
+  }, []);
+
+  /** WordGuard setup « Retour » — PIN already wiped; show PinSetup. */
+  const onBackToPinSetup = useCallback(() => {
+    awaitingWordGuardRef.current = false;
+    pendingSetupUnlockRef.current = null;
+    setVault('locked');
+    setError(null);
+    setPinGate(false);
+    setWordGate(false);
+  }, []);
+
+  const onPinSetupDone = useCallback((result: PinSetupUnlock) => {
+    // Hold pending unlock for AFTER word-guard enroll — never open vault here.
+    pendingSetupUnlockRef.current = result;
+    awaitingWordGuardRef.current = true;
+    setError(null);
+    setVault('locked');
+    setPinGate(true);
+    setWordGate(false);
+  }, []);
+
+  const onWordGuardSetupDone = useCallback(() => {
+    awaitingWordGuardRef.current = false;
+    setWordGate(true);
+    const pending = pendingSetupUnlockRef.current;
+    pendingSetupUnlockRef.current = null;
+    if (pending) {
+      void onPinUnlocked(pending);
+      return;
+    }
+    // Migration: PIN already existed — return to lock screen.
+    setPinGateEpoch((n) => n + 1);
+  }, [onPinUnlocked]);
 
   const onIdentityReady = useCallback((fp: string) => {
     setFingerprint(fp);
     setNeedsIdentity(false);
   }, []);
 
+  // Motion / light-sensor overlays only while vault content is open.
+  // On PIN / word-guard / lock screens they blank the UI on normal tapping
+  // (Samsung accelerometer) — looked like a crash during PIN entry.
+  const showVisualShield =
+    vault === 'open' &&
+    visual.globalMasked &&
+    visual.reason !== 'background';
+
   // Open hub takes over the shell (no nested ScrollViews).
   if (vault === 'open' && fingerprint && !needsIdentity) {
     return (
       <View style={styles.root}>
-        <VaultOpenPanel
-          fingerprint={fingerprint}
-          vaultBackend={vaultBackend}
-          screenNativeReady={screen.nativeReady}
-          onSessionLocked={onSessionLocked}
-        />
+        <VaultErrorBoundary>
+          <VaultOpenPanel
+            fingerprint={fingerprint}
+            vaultBackend={vaultBackend}
+            screenNativeReady={screen.nativeReady}
+            onSessionLocked={onSessionLocked}
+          />
+        </VaultErrorBoundary>
         <AppSwitcherMask visible={screen.appSwitcherMasked} />
         <VisualProtectionOverlay
-          visible={visual.globalMasked && visual.reason !== 'background'}
+          visible={showVisualShield}
           reason={visual.reason}
           blurOpacity={visual.blurOpacity}
         />
@@ -284,17 +410,86 @@ export function VaultGateScreen() {
     );
   }
 
-  // PIN gate (primary / decoy / duress) — no mode hints on UI.
-  if (vault === 'locked' && pinGate === true) {
+  // Loading PIN / word-guard config…
+  if (vault === 'locked' && (pinGate === null || wordGate === null)) {
+    return (
+      <View style={[styles.root, styles.loading]}>
+        <ActivityIndicator color={colors.primary} />
+        <OxText variant="caption" muted>
+          Chargement…
+        </OxText>
+      </View>
+    );
+  }
+
+  // First-run: force PIN setup before vault opens.
+  if (vault === 'locked' && pinGate === false) {
     return (
       <View style={styles.root}>
-        <LockScreen onUnlocked={(r) => void onPinUnlocked(r)} />
-        <AppSwitcherMask visible={screen.appSwitcherMasked} />
-        <VisualProtectionOverlay
-          visible={visual.globalMasked && visual.reason !== 'background'}
-          reason={visual.reason}
-          blurOpacity={visual.blurOpacity}
+        {error ? (
+          <View style={styles.gateError}>
+            <OxText variant="caption" danger style={styles.gateErrorText}>
+              {error}
+            </OxText>
+          </View>
+        ) : null}
+        <PinSetupScreen
+          onConfigured={onPinSetupDone}
+          onVaultGateReset={onVaultGateReset}
         />
+        <AppSwitcherMask visible={screen.appSwitcherMasked} />
+      </View>
+    );
+  }
+
+  // After PIN (or migration): enroll 3-of-12 word guard.
+  if (vault === 'locked' && pinGate === true && wordGate === false) {
+    return (
+      <View style={styles.root}>
+        <WordGuardSetupScreen
+          onConfigured={onWordGuardSetupDone}
+          onBackToPinSetup={onBackToPinSetup}
+        />
+        <AppSwitcherMask visible={screen.appSwitcherMasked} />
+      </View>
+    );
+  }
+
+  // PIN + words gate (primary / decoy / duress) — no biometrics first, no mode hints.
+  if (vault === 'locked' && pinGate === true && wordGate === true) {
+    return (
+      <View style={styles.root}>
+        {error ? (
+          <View style={styles.gateError}>
+            <OxText variant="caption" danger style={styles.gateErrorText}>
+              {error}
+            </OxText>
+          </View>
+        ) : null}
+        <LockScreen
+          onUnlocked={(r) => void onPinUnlocked(r)}
+          onVaultGateReset={onVaultGateReset}
+        />
+        <AppSwitcherMask visible={screen.appSwitcherMasked} />
+      </View>
+    );
+  }
+
+  // Full-screen unlock progress — do not fall through to the status card
+  // while vault === 'unlocking' (that looked like a hung hub load).
+  if (vault === 'unlocking') {
+    return (
+      <View style={[styles.root, styles.loading]}>
+        <ActivityIndicator color={colors.primary} />
+        <OxText variant="caption" muted>
+          Ouverture du coffre…
+        </OxText>
+        {error ? (
+          <OxText variant="caption" danger>
+            {error}
+          </OxText>
+        ) : null}
+        <AppSwitcherMask visible={screen.appSwitcherMasked} />
       </View>
     );
   }
@@ -325,11 +520,6 @@ export function VaultGateScreen() {
             }
           />
           <OxStatusDot
-            ok={Boolean(biometrics?.hardware)}
-            label="Verrou biométrique"
-            detail={biometrics ? describeBiometrics(biometrics) : '…'}
-          />
-          <OxStatusDot
             ok={vault === 'open'}
             label="SQLCipher"
             detail={dbDetail(vault, dbStatus)}
@@ -347,7 +537,7 @@ export function VaultGateScreen() {
               fingerprint
                 ? 'Ed25519 / X25519 enregistrée'
                 : needsIdentity && vault === 'open'
-                  ? 'À créer (phrase BIP-39)'
+                  ? 'Création silencieuse…'
                   : 'Verrouillée'
             }
           />
@@ -376,21 +566,14 @@ export function VaultGateScreen() {
           </OxText>
         ) : null}
 
-        {vault !== 'open' ? (
-          <OxButton
-            label={Platform.OS === 'web' ? 'Continuer' : 'Déverrouiller'}
-            onPress={() => void unlockBiometric()}
-            loading={vault === 'unlocking' || pinGate === null}
-            variant="cyber"
-          />
-        ) : needsIdentity ? (
+        {needsIdentity && vault === 'open' ? (
           <IdentitySetupPanel onReady={onIdentityReady} />
         ) : null}
       </OxScreen>
 
       <AppSwitcherMask visible={screen.appSwitcherMasked} />
       <VisualProtectionOverlay
-        visible={visual.globalMasked && visual.reason !== 'background'}
+        visible={showVisualShield}
         reason={visual.reason}
         blurOpacity={visual.blurOpacity}
       />
@@ -428,6 +611,18 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
     backgroundColor: colors.bgPrimary,
+  },
+  loading: {
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: space.md,
+  },
+  gateError: {
+    paddingHorizontal: space.lg,
+    paddingTop: space.md,
+  },
+  gateErrorText: {
+    textAlign: 'center',
   },
   content: {
     paddingTop: 72,

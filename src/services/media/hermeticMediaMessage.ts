@@ -47,7 +47,10 @@ export function parseHermeticMediaMessage(body: string): HermeticMediaPayload | 
     if (
       !parsed ||
       parsed.v !== 2 ||
-      (parsed.kind !== 'image' && parsed.kind !== 'video' && parsed.kind !== 'file') ||
+      (parsed.kind !== 'image' &&
+        parsed.kind !== 'video' &&
+        parsed.kind !== 'audio' &&
+        parsed.kind !== 'file') ||
       typeof parsed.mimeType !== 'string' ||
       typeof parsed.filename !== 'string' ||
       typeof parsed.keyHex !== 'string' ||
@@ -97,6 +100,9 @@ export function hermeticMediaDisplayLabel(payload: HermeticMediaPayload): string
   if (payload.kind === 'video') {
     return 'Vidéo sécurisée';
   }
+  if (payload.kind === 'audio') {
+    return 'Audio sécurisé';
+  }
   return 'Fichier sécurisé';
 }
 
@@ -124,6 +130,9 @@ export function mediaMessageLabelFr(body: string): string | null {
       }
       if (parsed.kind === 'video') {
         return name ? `Vidéo · ${name}` : 'Vidéo';
+      }
+      if (parsed.kind === 'audio') {
+        return name ? `Audio · ${name}` : 'Audio';
       }
       if (parsed.kind === 'file') {
         return name ? `Fichier · ${name}` : 'Fichier';

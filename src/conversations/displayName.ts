@@ -1,4 +1,5 @@
 import type { Conversation } from './types';
+import { dmPeerOf } from './peers';
 
 /** Pool de noms rigolos (FR) assignés aux contacts 1-on-1. */
 const FUNNY_CONTACT_NAMES = [
@@ -543,7 +544,7 @@ export function resolveConversationTitle(
   if (name) {
     return name;
   }
-  const peer = conversation.members.find((m) => m.fingerprint !== myFingerprint);
+  const peer = dmPeerOf(conversation, myFingerprint);
   return peer ? funnyNameForFingerprint(peer.fingerprint) : '1-on-1';
 }
 

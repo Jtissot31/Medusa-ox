@@ -9,6 +9,8 @@ import type { MediaKind } from '../../vault/mediaTypes';
 export const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
 /** Videos — no full re-encode in Expo Go; still cap download/decrypt. */
 export const MAX_VIDEO_BYTES = 80 * 1024 * 1024;
+/** Voice / audio recordings. */
+export const MAX_AUDIO_BYTES = 25 * 1024 * 1024;
 /** Documents / generic files. */
 export const MAX_FILE_BYTES = 15 * 1024 * 1024;
 /** Absolute ceiling for any single media object. */
@@ -20,6 +22,10 @@ export type DetectedMediaFormat =
   | 'gif'
   | 'webp'
   | 'mp4'
+  | 'm4a'
+  | 'wav'
+  | 'mp3'
+  | 'ogg'
   | 'pdf'
   | 'docx'
   | 'txt'
@@ -76,8 +82,27 @@ export function detectMediaFormat(bytes: Uint8Array): DetectedMediaFormat {
   ) {
     return 'webp';
   }
+  // WAV: RIFF....WAVE
+  if (
+    startsWith(bytes, [0x52, 0x49, 0x46, 0x46]) &&
+    bytes.byteLength >= 12 &&
+    startsWith(bytes, [0x57, 0x41, 0x56, 0x45], 8)
+  ) {
+    return 'wav';
+  }
+  // Ogg (Opus / Vorbis)
+  if (startsWith(bytes, [0x4f, 0x67, 0x67, 0x53])) {
+    return 'ogg';
+  }
+  // MP3: ID3 tag or frame sync
+  if (startsWith(bytes, [0x49, 0x44, 0x33])) {
+    return 'mp3';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && (bytes[1]! & 0xe0) === 0xe0) {
+    return 'mp3';
+  }
   if (bytes.byteLength >= 12) {
-    // ISO BMFF: size(4) + 'ftyp'
+    // ISO BMFF: size(4) + 'ftyp' + major brand
     const brand = String.fromCharCode(
       bytes[4]!,
       bytes[5]!,
@@ -85,6 +110,22 @@ export function detectMediaFormat(bytes: Uint8Array): DetectedMediaFormat {
       bytes[7]!,
     );
     if (brand === 'ftyp') {
+      const major = String.fromCharCode(
+        bytes[8]!,
+        bytes[9]!,
+        bytes[10]!,
+        bytes[11]!,
+      );
+      if (major === 'M4A ' || major === 'M4B ' || major === 'mp4a') {
+        return 'm4a';
+      }
+      // Compatible brands may still mark audio-only containers.
+      const compat = String.fromCharCode(
+        ...Array.from(bytes.subarray(16, Math.min(bytes.byteLength, 64))),
+      );
+      if (compat.includes('M4A ') || compat.includes('mp4a')) {
+        return 'm4a';
+      }
       return 'mp4';
     }
   }
@@ -123,6 +164,11 @@ export function formatToKind(format: DetectedMediaFormat): MediaKind | null {
       return 'image';
     case 'mp4':
       return 'video';
+    case 'm4a':
+    case 'wav':
+    case 'mp3':
+    case 'ogg':
+      return 'audio';
     case 'pdf':
     case 'docx':
     case 'txt':
@@ -144,6 +190,14 @@ export function formatToMime(format: DetectedMediaFormat): string {
       return 'image/webp';
     case 'mp4':
       return 'video/mp4';
+    case 'm4a':
+      return 'audio/mp4';
+    case 'wav':
+      return 'audio/wav';
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'ogg':
+      return 'audio/ogg';
     case 'pdf':
       return 'application/pdf';
     case 'docx':
@@ -161,6 +215,9 @@ function maxBytesForKind(kind: MediaKind): number {
   }
   if (kind === 'video') {
     return MAX_VIDEO_BYTES;
+  }
+  if (kind === 'audio') {
+    return MAX_AUDIO_BYTES;
   }
   return MAX_FILE_BYTES;
 }
@@ -184,13 +241,17 @@ export function validateMediaBytes(
     };
   }
 
-  const format = detectMediaFormat(bytes);
-  if (format === 'unknown') {
+  const detected = detectMediaFormat(bytes);
+  if (detected === 'unknown') {
     return {
       ok: false,
       reason: 'Type de fichier non reconnu (signature magique invalide).',
     };
   }
+
+  // Some recorders emit ISO BMFF with generic brands for M4A voice notes.
+  const format: DetectedMediaFormat =
+    claimedKind === 'audio' && detected === 'mp4' ? 'm4a' : detected;
 
   const kind = formatToKind(format);
   if (!kind) {

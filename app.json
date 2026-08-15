@@ -12,7 +12,7 @@
       "bundleIdentifier": "ox.medusa.app",
       "infoPlist": {
         "NSFaceIDUsageDescription": "MEDUSA OX utilise Face ID pour déverrouiller votre coffre local.",
-        "NSMicrophoneUsageDescription": "MEDUSA OX utilise le micro pour les appels audio chiffrés avec anonymisation vocale.",
+        "NSMicrophoneUsageDescription": "MEDUSA OX utilise le micro pour les appels audio et les notes vocales chiffrées dans le coffre local.",
         "LSApplicationQueriesSchemes": [
           "orbot",
           "orbot-auth"
@@ -105,7 +105,9 @@
       ],
       "expo-iap",
       "expo-font",
-      "expo-video"
+      "expo-video",
+      "expo-audio",
+      "expo-asset"
     ]
   }
 }

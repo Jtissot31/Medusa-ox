@@ -48,8 +48,8 @@ export type ObfuscatedTransportOptions = {
    * (shared with local relay for unwrap). Production should negotiate ECDH.
    */
   wagonKey?: Uint8Array;
-  /** Called each beat with a full 2048-byte wagon (hex). */
-  onWagon?: (wagonHex: string) => void;
+  /** Called each beat with a full 2048-byte wagon (hex). Return false if not sent. */
+  onWagon?: (wagonHex: string) => boolean | void;
   /** Start metronome immediately. */
   autoStart?: boolean;
 };
@@ -187,7 +187,9 @@ export class ObfuscatedTransport {
   private running = false;
   private foregroundMs: number;
   private backgroundMs: number;
-  private onWagon: ((wagonHex: string) => void) | null;
+  private onWagon: ((wagonHex: string) => boolean | void) | null;
+  private beatsSent = 0;
+  private beatsDropped = 0;
   private appState: AppStateStatus =
     Platform.OS === 'web' ? 'active' : AppState.currentState;
 
@@ -203,8 +205,16 @@ export class ObfuscatedTransport {
     }
   }
 
-  setOnWagon(cb: ((wagonHex: string) => void) | null): void {
+  setOnWagon(cb: ((wagonHex: string) => boolean | void) | null): void {
     this.onWagon = cb;
+  }
+
+  getBeatsSent(): number {
+    return this.beatsSent;
+  }
+
+  getBeatsDropped(): number {
+    return this.beatsDropped;
   }
 
   isRunning(): boolean {
@@ -251,6 +261,8 @@ export class ObfuscatedTransport {
       wipeBytes(item);
     }
     this.queue = [];
+    this.beatsSent = 0;
+    this.beatsDropped = 0;
   }
 
   /** Wipe session key material (call on logout). */
@@ -268,7 +280,11 @@ export class ObfuscatedTransport {
     if (this.appState !== 'active' && this.backgroundMs <= 0) {
       return 'Train & wagons — suspendu (arrière-plan)';
     }
-    return `Train & wagons — ${interval} ms · file ${this.queue.length}`;
+    const depth = this.queue.length;
+    if (depth > 0) {
+      return `Train & wagons — ${interval} ms · file ${depth} · ${this.beatsSent} battements`;
+    }
+    return `Train & wagons — ${interval} ms · ${this.beatsSent} battements`;
   }
 
   private onAppState = (next: AppStateStatus): void => {
@@ -313,7 +329,15 @@ export class ObfuscatedTransport {
         wagon = await packWagon('dummy', null, this.key);
       }
       const hex = bytesToHex(wagon);
-      this.onWagon?.(hex);
+      if (this.onWagon) {
+        if (this.onWagon(hex) === false) {
+          this.beatsDropped += 1;
+        } else {
+          this.beatsSent += 1;
+        }
+      } else {
+        this.beatsDropped += 1;
+      }
       wipeBytes(wagon);
     } catch {
       if (next) {

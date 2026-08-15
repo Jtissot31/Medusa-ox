@@ -138,9 +138,35 @@ export class RelayWebSocketClient {
     if (!this.obfuscationEnabled) {
       return 'Train & wagons — désactivé';
     }
-    return (
-      this.transport?.getStatusFr() ?? 'Train & wagons — en attente du relais'
-    );
+    const transport = getObfuscatedTransport();
+    if (!transport.isRunning()) {
+      return 'Train & wagons — arrêté';
+    }
+    const base = transport.getStatusFr();
+    const wsLive = this.ws != null && this.ws.readyState === WebSocket.OPEN;
+    if (!wsLive) {
+      const dropped = transport.getBeatsDropped();
+      if (dropped > 0) {
+        return `${base} · relais hors ligne (${dropped} non envoyés)`;
+      }
+      return `${base} · relais hors ligne`;
+    }
+    return base;
+  }
+
+  /**
+   * Send a packed 2048-byte wagon on the wire (Train obfuscation).
+   * Returns false when obfuscation is off or the socket is not open.
+   */
+  sendWagonFrame(wagonHex: string): boolean {
+    if (!this.obfuscationEnabled) {
+      return false;
+    }
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.ws.send(JSON.stringify({ type: 'wagon_frame', wagonHex }));
+    return true;
   }
 
   /** Update alias blind-index subscription without dropping fingerprint mailbox. */
@@ -204,12 +230,111 @@ export class RelayWebSocketClient {
   }
 
   /**
+   * Round-trip `ping` → `pong` so half-open sockets fail fast before onion send.
+   */
+  awaitPing(timeoutMs = 3_000): Promise<void> {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return Promise.reject(
+        new Error(
+          'WebSocket relais non connecté. Lancez npm run relay:start.',
+        ),
+      );
+    }
+    return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let unsub: (() => void) | null = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        unsub?.();
+        unsub = null;
+      };
+      timer = setTimeout(() => {
+        cleanup();
+        reject(
+          new Error(
+            'Relais — pas de pong (socket morte ?). Vérifiez npm run relay:start.',
+          ),
+        );
+      }, timeoutMs);
+      unsub = this.subscribe((ev) => {
+        if (ev.type === 'pong') {
+          cleanup();
+          resolve();
+        }
+        if (ev.type === 'error') {
+          cleanup();
+          reject(new Error(ev.message));
+        }
+        if (ev.type === 'state' && ev.state === 'disconnected') {
+          cleanup();
+          reject(
+            new Error(
+              'WebSocket relais non connecté. Lancez npm run relay:start.',
+            ),
+          );
+        }
+      });
+      if (!this.sendControlJson({ type: 'ping' })) {
+        cleanup();
+        reject(
+          new Error(
+            'WebSocket relais non connecté. Lancez npm run relay:start.',
+          ),
+        );
+      }
+    });
+  }
+
+  /** Close + reopen the mailbox socket (clears half-open state after relay restart). */
+  forceReconnect(): void {
+    if (!this.fingerprint) {
+      return;
+    }
+    this.openSocket();
+  }
+
+  /**
    * Forward an onion cell and wait for relay `forward_ack` (or error).
    * Prevents marking contact requests "sent" when the exit hop rejects the cell.
+   * Retries once after ping/reconnect when the socket looks alive but is silent.
    */
-  sendOnionAwaitAck(
+  async sendOnionAwaitAck(
     cell: SealedOnionCell,
     timeoutMs = 8_000,
+  ): Promise<{ hops: string[] }> {
+    try {
+      await this.awaitPing(Math.min(3_000, timeoutMs));
+      return await this.sendOnionAwaitAckOnce(cell, timeoutMs);
+    } catch (first) {
+      const msg = first instanceof Error ? first.message : String(first);
+      const recoverable =
+        /accusé oignon|forward_ack|pas de pong|non connecté|socket morte/i.test(
+          msg,
+        );
+      if (!recoverable || !this.fingerprint) {
+        throw first instanceof Error ? first : new Error(msg);
+      }
+      this.forceReconnect();
+      try {
+        await this.waitForSubscribed(timeoutMs);
+        await this.awaitPing(Math.min(3_000, timeoutMs));
+        return await this.sendOnionAwaitAckOnce(cell, timeoutMs);
+      } catch (second) {
+        throw second instanceof Error
+          ? second
+          : new Error(
+              'Relais — pas d’accusé oignon (forward_ack). Vérifiez npm run relay:start.',
+            );
+      }
+    }
+  }
+
+  private sendOnionAwaitAckOnce(
+    cell: SealedOnionCell,
+    timeoutMs: number,
   ): Promise<{ hops: string[] }> {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(
@@ -246,8 +371,16 @@ export class RelayWebSocketClient {
           cleanup();
           reject(new Error(ev.message));
         }
+        if (ev.type === 'state' && ev.state === 'disconnected') {
+          cleanup();
+          reject(
+            new Error(
+              'WebSocket relais non connecté. Lancez npm run relay:start.',
+            ),
+          );
+        }
       });
-      if (!this.sendRawJson({ type: 'onion_forward', cell })) {
+      if (!this.sendControlJson({ type: 'onion_forward', cell })) {
         cleanup();
         reject(
           new Error(
@@ -273,6 +406,18 @@ export class RelayWebSocketClient {
   }
 
   /**
+   * Send a JSON control frame immediately (not via Train wagons).
+   * Used when the caller waits for a matching `forward_ack`.
+   */
+  private sendControlJson(obj: unknown): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.ws.send(JSON.stringify(obj));
+    return true;
+  }
+
+  /**
    * Send a JSON control frame. When the Train is running and the frame fits a
    * wagon, it is queued for the metronome; otherwise sent immediately (plain).
    */
@@ -281,10 +426,11 @@ export class RelayWebSocketClient {
       return false;
     }
     const text = JSON.stringify(obj);
+    const transport = getObfuscatedTransport();
     if (
       this.obfuscationEnabled &&
-      this.transport?.isRunning() &&
-      this.transport.enqueueText(text)
+      transport.isRunning() &&
+      transport.enqueueText(text)
     ) {
       return true;
     }
@@ -299,12 +445,7 @@ export class RelayWebSocketClient {
     if (!this.transport) {
       this.transport = getObfuscatedTransport();
     }
-    this.transport.setOnWagon((wagonHex) => {
-      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-        return;
-      }
-      this.ws.send(JSON.stringify({ type: 'wagon_frame', wagonHex }));
-    });
+    this.transport.setOnWagon((wagonHex) => this.sendWagonFrame(wagonHex));
     this.transport.start();
   }
 
@@ -352,7 +493,7 @@ export class RelayWebSocketClient {
         if (this.ws !== ws) {
           return;
         }
-        this.handleMessage(String(ev.data));
+        void this.ingestSocketData(ev.data);
       };
 
       ws.onerror = () => {
@@ -370,7 +511,7 @@ export class RelayWebSocketClient {
           return;
         }
         this.clearPing();
-        this.stopTransport();
+        // Keep the Train metronome running — dummy wagons resume once WS reconnects.
         this.ws = null;
         if (this.intentionalClose) {
           this.setState('disconnected');
@@ -388,6 +529,30 @@ export class RelayWebSocketClient {
     }
   }
 
+  /** Coerce RN / web WS payloads (string | ArrayBuffer | Blob) to text. */
+  private async ingestSocketData(data: unknown): Promise<void> {
+    try {
+      let raw: string;
+      if (typeof data === 'string') {
+        raw = data;
+      } else if (data instanceof ArrayBuffer) {
+        raw = new TextDecoder().decode(data);
+      } else if (ArrayBuffer.isView(data)) {
+        raw = new TextDecoder().decode(data);
+      } else if (
+        typeof Blob !== 'undefined' &&
+        data instanceof Blob
+      ) {
+        raw = await data.text();
+      } else {
+        raw = String(data);
+      }
+      this.handleMessage(raw);
+    } catch {
+      /* ignore malformed frames */
+    }
+  }
+
   private handleMessage(raw: string): void {
     let msg: Record<string, unknown>;
     try {
@@ -398,6 +563,13 @@ export class RelayWebSocketClient {
     const type = msg.type;
     if (type === 'subscribed') {
       this.setState('subscribed');
+      return;
+    }
+    if (type === 'pong') {
+      this.emit({
+        type: 'pong',
+        t: typeof msg.t === 'number' ? msg.t : Date.now(),
+      });
       return;
     }
     if (type === 'delivery' && Array.isArray(msg.blobs)) {
@@ -427,6 +599,9 @@ export class RelayWebSocketClient {
         ciphertextHex: msg.ciphertextHex,
         nonceHex: msg.nonceHex,
       });
+    }
+    if (type === 'relay_migration') {
+      this.emit({ type: 'relay_migration', signal: msg });
     }
   }
 

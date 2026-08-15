@@ -1,7 +1,7 @@
 /**
  * E2EE contact handshake after alias blind-index discovery.
  *
- * Contact requests are onion-routed to SHA256(alias‖pepper) mailboxes (not
+ * Contact requests are onion-routed to HMAC-SHA256(key = serverSalt, message = alias) mailboxes (not
  * cleartext pubkey). Accept exchanges public keys and provisions a DM root;
  * refuse/ignore never sends a network confirmation.
  */
@@ -10,19 +10,28 @@ import { hkdf } from '@noble/hashes/hkdf.js';
 import { sha256 } from '@noble/hashes/sha2.js';
 import * as Crypto from 'expo-crypto';
 
-import { getConversationRepository } from '../conversations';
+import { getConversationRepository, mergeConversationMembers } from '../conversations';
 import type { ConversationMember } from '../conversations/types';
+import {
+  computeBlindIndex,
+  DEFAULT_ALIAS_SERVER_SALT,
+  normalizeOxAlias,
+} from '../crypto/alias';
 import { bytesToHex, hexToBytes, utf8, wipeBytes } from '../crypto/bytes';
-import { deterministicDmConversationId } from '../crypto/fingerprint';
+import {
+  deterministicDmConversationId,
+  fingerprintsEqual,
+  relayFingerprintHex,
+} from '../crypto/fingerprint';
 import {
   publicKeysHex,
   type IdentityKeypair,
 } from '../crypto/keygen';
 import { setFriendStatus } from '../friends/store';
 import { deriveDmRootKey } from '../groups';
-import { buildCircuit, getActiveCircuit } from '../network/circuit';
+import { buildCircuit } from '../network/circuit';
 import { wrapOnionPayload } from '../network/onion';
-import type { DeliveryBlob } from '../network/types';
+import type { Circuit, DeliveryBlob } from '../network/types';
 import { getRelayClient } from '../network/websocket';
 import {
   deviceBoundOptions,
@@ -30,14 +39,19 @@ import {
   STORE_KEYS,
 } from '../storage/secureStore';
 
+import { getAliasServerSalt } from './api/AliasService';
 import {
-  computeBlindIndex,
   normalizeAlias,
   recordIncomingContactRequest,
   resolveOutgoingOnAccept,
   type EnvelopeSenderPublicKeys,
   type PendingContactRequest,
 } from './contactService';
+
+async function routingBlindIndex(alias: string): Promise<string> {
+  const salt = await getAliasServerSalt();
+  return computeBlindIndex(alias, salt);
+}
 
 const CONTACT_SEAL_INFO = utf8('MEDUSA-OX-CONTACT-SEAL-v1');
 
@@ -70,6 +84,15 @@ export type HandshakeAcceptEnvelope = {
   acceptorFingerprint: string;
   acceptorPublicKeys: EnvelopeSenderPublicKeys;
   createdAt: number;
+  /** Accepter's PQ Double Ratchet session_init (initiator). */
+  pqSessionInit?: {
+    v: 1;
+    kind: 'session_init';
+    conversationId: string;
+    x25519PublicKeyHex: string;
+    mlKemPublicKeyHex: string;
+    cipher: 'aes-gcm' | 'xchacha20';
+  };
 };
 
 export type HandshakeEnvelope =
@@ -101,16 +124,18 @@ async function deriveContactSealKey(alias: string): Promise<Uint8Array> {
 export async function sealContactRequest(
   targetAlias: string,
   inner: ContactRequestInner,
+  salt?: string,
 ): Promise<SealedContactRequestEnvelope> {
   const key = await deriveContactSealKey(targetAlias);
   try {
     const nonce = await Crypto.getRandomBytesAsync(12);
     const aes = gcm(key, nonce);
     const ciphertext = aes.encrypt(utf8(JSON.stringify(inner)));
+    const resolvedSalt = salt ?? (await getAliasServerSalt());
     return {
       v: 1,
       kind: 'contact_request_sealed',
-      blindIndex: computeBlindIndex(targetAlias),
+      blindIndex: computeBlindIndex(targetAlias, resolvedSalt),
       ciphertextHex: bytesToHex(ciphertext),
       nonceHex: bytesToHex(nonce),
     };
@@ -185,15 +210,14 @@ export function parseHandshakeEnvelope(json: string): HandshakeEnvelope | null {
 async function ensureSendCircuit(
   identity: IdentityKeypair,
 ): Promise<{
-  circuit: NonNullable<ReturnType<typeof getActiveCircuit>>;
+  circuit: Circuit;
   client: ReturnType<typeof getRelayClient>;
 }> {
   const { ensureRelaySubscribed } = await import('../network/messaging');
   await ensureRelaySubscribed(identity);
-  let circuit = getActiveCircuit();
-  if (!circuit) {
-    circuit = (await buildCircuit()).circuit;
-  }
+  // Always refresh hop keys from /directory — stale circuits after relay restart
+  // decrypt-fail or silent-drop on half-open sockets.
+  const circuit = (await buildCircuit()).circuit;
   return { circuit, client: getRelayClient() };
 }
 
@@ -202,18 +226,28 @@ export function buildContactRequestInner(params: {
   senderAlias: string;
   targetAlias: string;
   requestId?: string;
+  pqHybridPubs?: {
+    x25519PublicKeyHex: string;
+    mlKemPublicKeyHex: string;
+  };
 }): ContactRequestInner {
   const keys = publicKeysHex(params.identity);
   return {
     v: 1,
     kind: 'contact_request',
     requestId: params.requestId ?? randomRequestId(),
-    targetAlias: normalizeAlias(params.targetAlias) ?? params.targetAlias,
-    senderAlias: normalizeAlias(params.senderAlias) ?? params.senderAlias,
+    targetAlias: normalizeOxAlias(params.targetAlias) ?? params.targetAlias,
+    senderAlias: normalizeOxAlias(params.senderAlias) ?? params.senderAlias,
     senderFingerprint: params.identity.fingerprint,
     senderPublicKeys: {
       ed25519PublicKeyHex: keys.ed25519PublicKeyHex,
       x25519PublicKeyHex: keys.x25519PublicKeyHex,
+      ...(params.pqHybridPubs
+        ? {
+            pqX25519PublicKeyHex: params.pqHybridPubs.x25519PublicKeyHex,
+            mlKemPublicKeyHex: params.pqHybridPubs.mlKemPublicKeyHex,
+          }
+        : {}),
     },
     createdAt: Date.now(),
   };
@@ -226,11 +260,37 @@ export async function sendSealedContactRequest(
   inner: ContactRequestInner,
 ): Promise<void> {
   const { circuit, client } = await ensureSendCircuit(identity);
-  const sealed = await sealContactRequest(targetAlias, inner);
-  const blindIndex = sealed.blindIndex;
-  const cell = await wrapOnionPayload(circuit, blindIndex, sealed);
+  const salt = await getAliasServerSalt({ force: true });
+  const sealed = await sealContactRequest(targetAlias, inner, salt);
+  const cell = await wrapOnionPayload(circuit, sealed.blindIndex, sealed);
   await client.sendOnionAwaitAck(cell);
   void identity;
+}
+
+/** Fingerprint mailbox is canonical; alias blind-index is a fallback if the peer's FP sub is stale. */
+async function notifyHandshakeAccept(
+  identity: IdentityKeypair,
+  accept: HandshakeAcceptEnvelope,
+  dest: { fingerprint: string; alias?: string | null },
+): Promise<void> {
+  const { circuit, client } = await ensureSendCircuit(identity);
+  const cell = await wrapOnionPayload(circuit, dest.fingerprint, accept);
+  await client.sendOnionAwaitAck(cell);
+  const alias = dest.alias ? normalizeAlias(dest.alias) : null;
+  if (!alias) {
+    return;
+  }
+  try {
+    const blind = await routingBlindIndex(alias);
+    const fpHex = relayFingerprintHex(dest.fingerprint);
+    if (blind === fpHex) {
+      return;
+    }
+    const aliasCell = await wrapOnionPayload(circuit, blind, accept);
+    await client.sendOnionAwaitAck(aliasCell);
+  } catch {
+    /* Fingerprint delivery already succeeded. */
+  }
 }
 
 async function storeDmRoot(
@@ -254,14 +314,40 @@ async function storeDmRoot(
   }
 }
 
-async function upsertHandshakeConversation(
+function assertPeerHandshakeKeys(keys: EnvelopeSenderPublicKeys): void {
+  if (
+    typeof keys.ed25519PublicKeyHex !== 'string' ||
+    keys.ed25519PublicKeyHex.length !== 64 ||
+    typeof keys.x25519PublicKeyHex !== 'string' ||
+    keys.x25519PublicKeyHex.length !== 64
+  ) {
+    throw new Error('Clés du correspondant invalides — handshake incomplet.');
+  }
+}
+
+/**
+ * Local half of alias handshake: bind DM to peer fingerprint, store ECDH root,
+ * initialize PQ Double Ratchet when hybrid pubs are known, mark friends so BOTH
+ * parties can send immediately (no wait for first inbound).
+ */
+export async function establishAcceptedDmSession(
   identity: IdentityKeypair,
   peer: {
     fingerprint: string;
     publicKeys: EnvelopeSenderPublicKeys;
     displayAlias: string;
   },
-): Promise<string> {
+  options?: {
+    /** When accepter: create initiator and return session_init for handshake_accept. */
+    asInitiator?: boolean;
+    /** When requester: create responder from acceptor's session_init. */
+    peerSessionInit?: HandshakeAcceptEnvelope['pqSessionInit'];
+    pendingRequestId?: string;
+  },
+): Promise<{ conversationId: string; pqSessionInit?: HandshakeAcceptEnvelope['pqSessionInit'] }> {
+  assertPeerHandshakeKeys(peer.publicKeys);
+  relayFingerprintHex(peer.fingerprint);
+
   const conversationId = deterministicDmConversationId(
     identity.fingerprint,
     peer.fingerprint,
@@ -282,35 +368,93 @@ async function upsertHandshakeConversation(
     role: 'owner',
   };
 
-  if (existing) {
-    const hasPeer = existing.members.some(
-      (m) => m.fingerprint === peer.fingerprint,
+  await repo.upsertConversation({
+    id: conversationId,
+    kind: 'dm',
+    title: existing?.title ?? null,
+    displayName: existing?.displayName?.trim() || peer.displayAlias,
+    createdAt: existing?.createdAt ?? Date.now(),
+    ephemeralTimerSec: existing?.ephemeralTimerSec ?? null,
+    members: mergeConversationMembers(existing?.members ?? [], [
+      peerMember,
+      selfMember,
+    ]),
+  });
+
+  try {
+    await storeDmRoot(
+      identity,
+      peer.publicKeys.x25519PublicKeyHex,
+      conversationId,
     );
-    if (!hasPeer) {
-      await repo.addMember(conversationId, peerMember);
-    }
-    if (!existing.displayName?.trim()) {
-      await repo.setDisplayName(conversationId, peer.displayAlias);
-    }
-  } else {
-    await repo.upsertConversation({
-      id: conversationId,
-      kind: 'dm',
-      title: null,
-      displayName: peer.displayAlias,
-      createdAt: Date.now(),
-      ephemeralTimerSec: null,
-      members: [peerMember, selfMember],
-    });
+  } catch {
+    /* Send/receive derive the root live from member X25519 keys. */
   }
 
-  await storeDmRoot(
-    identity,
-    peer.publicKeys.x25519PublicKeyHex,
-    conversationId,
-  );
+  let pqSessionInit: HandshakeAcceptEnvelope['pqSessionInit'] | undefined;
+  try {
+    const {
+      establishPqRatchetAsInitiator,
+      establishPqRatchetAsResponder,
+      hybridPubsFromSenderKeys,
+      loadPendingHybridPair,
+      deletePendingHybridPair,
+      bindPendingHybridToConversation,
+      notePeerSessionInit,
+      isUsableSessionInit,
+    } = await import('../network/pqDmSession');
+
+    const peerHybrid = hybridPubsFromSenderKeys(peer.publicKeys);
+    if (options?.asInitiator && peerHybrid) {
+      pqSessionInit = await establishPqRatchetAsInitiator({
+        conversationId,
+        remoteX25519PublicHex: peerHybrid.x25519PublicKeyHex,
+        remoteMlKemPublicHex: peerHybrid.mlKemPublicKeyHex,
+      });
+    } else if (
+      options?.peerSessionInit &&
+      isUsableSessionInit(options.peerSessionInit)
+    ) {
+      await notePeerSessionInit(conversationId, options.peerSessionInit);
+      const pendingId = options.pendingRequestId;
+      if (pendingId) {
+        await bindPendingHybridToConversation(pendingId, conversationId);
+      }
+      const localPair =
+        (await loadPendingHybridPair(conversationId)) ??
+        (pendingId ? await loadPendingHybridPair(pendingId) : null);
+      if (localPair) {
+        try {
+          await establishPqRatchetAsResponder(
+            options.peerSessionInit,
+            localPair,
+          );
+          // Keep conversationId pending as backup for first inbound PQ recovery.
+          if (pendingId) {
+            await deletePendingHybridPair(pendingId);
+          }
+        } finally {
+          const { wipeHybridKeyPair } = await import(
+            '../crypto/pq-double-ratchet/PQCryptoPrimitives'
+          );
+          wipeHybridKeyPair(localPair);
+        }
+      } else if (__DEV__) {
+        console.warn(
+          '[pq] accept: pending hybrid missing — peer must re-friend if PQ DMs fail',
+          conversationId,
+        );
+      }
+    }
+  } catch (e) {
+    if (__DEV__) {
+      console.warn('[pq] establishAcceptedDmSession ratchet init failed', e);
+    }
+    /* Ratchet init is best-effort at accept; messaging migrates on next DM. */
+  }
+
   await setFriendStatus(peer.fingerprint, conversationId, 'friends');
-  return conversationId;
+  return { conversationId, pqSessionInit };
 }
 
 /** Accept an incoming alias contact request — creates DM + notifies sender. */
@@ -323,11 +467,15 @@ export async function acceptContactHandshake(
     throw new Error('Demande entrante invalide.');
   }
 
-  const conversationId = await upsertHandshakeConversation(identity, {
-    fingerprint: pending.peerFingerprint,
-    publicKeys: pending.peerPublicKeys,
-    displayAlias: pending.peerAlias,
-  });
+  const { conversationId, pqSessionInit } = await establishAcceptedDmSession(
+    identity,
+    {
+      fingerprint: pending.peerFingerprint,
+      publicKeys: pending.peerPublicKeys,
+      displayAlias: pending.peerAlias,
+    },
+    { asInitiator: true },
+  );
 
   const keys = publicKeysHex(identity);
   const accept: HandshakeAcceptEnvelope = {
@@ -340,17 +488,21 @@ export async function acceptContactHandshake(
     acceptorPublicKeys: {
       ed25519PublicKeyHex: keys.ed25519PublicKeyHex,
       x25519PublicKeyHex: keys.x25519PublicKeyHex,
+      ...(pqSessionInit
+        ? {
+            pqX25519PublicKeyHex: pqSessionInit.x25519PublicKeyHex,
+            mlKemPublicKeyHex: pqSessionInit.mlKemPublicKeyHex,
+          }
+        : {}),
     },
     createdAt: Date.now(),
+    ...(pqSessionInit ? { pqSessionInit } : {}),
   };
 
-  const { circuit, client } = await ensureSendCircuit(identity);
-  const cell = await wrapOnionPayload(
-    circuit,
-    pending.peerFingerprint,
-    accept,
-  );
-  await client.sendOnionAwaitAck(cell);
+  await notifyHandshakeAccept(identity, accept, {
+    fingerprint: pending.peerFingerprint,
+    alias: pending.peerAlias,
+  });
 
   return { conversationId };
 }
@@ -360,8 +512,12 @@ async function handleInboundSealedRequest(
   envelope: SealedContactRequestEnvelope,
   myAlias: string,
 ): Promise<boolean> {
-  const expectedBlind = computeBlindIndex(myAlias);
-  if (envelope.blindIndex !== expectedBlind) {
+  const expectedBlind = await routingBlindIndex(myAlias);
+  const legacyBlind = computeBlindIndex(myAlias, DEFAULT_ALIAS_SERVER_SALT);
+  if (
+    envelope.blindIndex !== expectedBlind &&
+    envelope.blindIndex !== legacyBlind
+  ) {
     // Stale alias / wrong mailbox — drop silently.
     return true;
   }
@@ -369,7 +525,7 @@ async function handleInboundSealedRequest(
   if (!inner) {
     return true;
   }
-  if (inner.senderFingerprint === identity.fingerprint) {
+  if (fingerprintsEqual(inner.senderFingerprint, identity.fingerprint)) {
     return true;
   }
   await recordIncomingContactRequest({
@@ -386,14 +542,21 @@ async function handleInboundAccept(
   identity: IdentityKeypair,
   envelope: HandshakeAcceptEnvelope,
 ): Promise<boolean> {
-  if (envelope.acceptorFingerprint === identity.fingerprint) {
+  if (fingerprintsEqual(envelope.acceptorFingerprint, identity.fingerprint)) {
     return true;
   }
-  await upsertHandshakeConversation(identity, {
-    fingerprint: envelope.acceptorFingerprint,
-    publicKeys: envelope.acceptorPublicKeys,
-    displayAlias: normalizeAlias(envelope.acceptorAlias) ?? envelope.acceptorAlias,
-  });
+  await establishAcceptedDmSession(
+    identity,
+    {
+      fingerprint: envelope.acceptorFingerprint,
+      publicKeys: envelope.acceptorPublicKeys,
+      displayAlias: normalizeAlias(envelope.acceptorAlias) ?? envelope.acceptorAlias,
+    },
+    {
+      peerSessionInit: envelope.pqSessionInit,
+      pendingRequestId: envelope.requestId,
+    },
+  );
   await resolveOutgoingOnAccept(envelope.requestId, {
     peerFingerprint: envelope.acceptorFingerprint,
     peerAlias: normalizeAlias(envelope.acceptorAlias) ?? envelope.acceptorAlias,

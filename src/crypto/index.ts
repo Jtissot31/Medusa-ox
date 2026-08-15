@@ -35,6 +35,19 @@ export {
   shortFingerprint,
 } from './fingerprint';
 export {
+  createInitiatorSession,
+  createResponderSession,
+  decryptMessage,
+  encryptMessage,
+  wipeState,
+} from './pq-double-ratchet';
+export type {
+  CipherSuite,
+  PqRatchetEnvelope,
+  RatchetState,
+  SessionInitWirePayload,
+} from './pq-double-ratchet';
+export {
   createAndStoreIdentity,
   clearIdentitySessionCache,
   hasIdentitySessionCache,
@@ -47,3 +60,21 @@ export {
   storeIdentity,
   wipeStoredIdentity,
 } from './identityStore';
+export {
+  ALIAS_OWNERSHIP_PREFIX,
+  ALIAS_REGEN_PREFIX,
+  DEFAULT_ALIAS_SERVER_SALT,
+  buildOwnershipMessage,
+  buildRegenMessage,
+  computeBlindIndex,
+  formatAliasDisplay,
+  generateRandomAlias,
+  loadOxAliasProfile,
+  normalizeOxAlias,
+  saveOxAliasProfile,
+  signAliasOwnership,
+  signAliasRegeneration,
+  subscribeOxAlias,
+  wipeOxAliasProfile,
+} from './alias';
+export type { AliasStatus, OxAliasProfile } from './alias';

@@ -14,7 +14,7 @@ import {
   View,
 } from 'react-native';
 import { useVideoPlayer, VideoView } from 'expo-video';
-import { FileText, Image as ImageIcon, Lock, Video, X } from '../icons/lucide';
+import { FileText, Image as ImageIcon, Lock, Mic, Video, X } from '../icons/lucide';
 
 import { HoldToRevealMessage } from './HoldToRevealMessage';
 import { base64ToBytes, wipeBytes } from '../../crypto/bytes';
@@ -31,7 +31,7 @@ import {
   disposeSafeMedia,
   type SafeDecodedMedia,
 } from '../../services/security';
-import { parseVaultMediaMessage } from '../../vault';
+import { parseVaultMediaMessage, type MediaKind } from '../../vault';
 
 export type HermeticMediaViewerProps = {
   body: string;
@@ -53,9 +53,12 @@ function placeholderColor(body: string): string {
   return colors.surfaceElevated;
 }
 
-function MediaKindIcon({ kind }: { kind: 'image' | 'video' | 'file' }) {
+function MediaKindIcon({ kind }: { kind: MediaKind }) {
   if (kind === 'video') {
     return <Video size={22} color={colors.textMuted} strokeWidth={1.75} />;
+  }
+  if (kind === 'audio') {
+    return <Mic size={22} color={colors.textMuted} strokeWidth={1.75} />;
   }
   if (kind === 'file') {
     return <FileText size={22} color={colors.textMuted} strokeWidth={1.75} />;
@@ -244,6 +247,17 @@ export function HermeticMediaViewer({
               {safe.kind === 'video' && safe.displayUri ? (
                 <FullscreenVideo uri={safe.displayUri} />
               ) : null}
+              {safe.kind === 'audio' ? (
+                <View style={styles.fileBox}>
+                  <Mic size={36} color={colors.text} strokeWidth={1.5} />
+                  <Text style={styles.modalHint}>
+                    Audio · {safe.mimeType}
+                  </Text>
+                  {safe.displayUri ? (
+                    <Text style={styles.modalHint}>Lecture dans le coffre.</Text>
+                  ) : null}
+                </View>
+              ) : null}
               {safe.kind === 'file' ? (
                 <View style={styles.fileBox}>
                   <FileText size={36} color={colors.text} strokeWidth={1.5} />
@@ -273,8 +287,10 @@ export function shouldRenderHermeticMedia(body: string): boolean {
 
 const styles = StyleSheet.create({
   row: {
-    // Padding (not margin) so the registered reveal band includes vertical gaps.
-    paddingVertical: space.xs,
+    // Padding (not margin/gap) so the full-width row owns vertical space between items.
+    width: '100%',
+    alignSelf: 'stretch',
+    paddingVertical: space.sm,
     paddingHorizontal: space.lg,
   },
   rowOut: { alignItems: 'flex-end' },

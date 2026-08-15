@@ -211,8 +211,19 @@ export async function decodeMediaSafely(
     };
   }
 
-  // Video / other: validate only — no atom rewrite on receive (done on send).
-  const ext = gate.format === 'mp4' ? 'mp4' : 'bin';
+  // Video / audio / other: validate only — no atom rewrite on receive (done on send).
+  const ext =
+    gate.format === 'mp4'
+      ? 'mp4'
+      : gate.format === 'm4a'
+        ? 'm4a'
+        : gate.format === 'wav'
+          ? 'wav'
+          : gate.format === 'mp3'
+            ? 'mp3'
+            : gate.format === 'ogg'
+              ? 'ogg'
+              : 'bin';
   const uri = await writeTempBytes(bytes, ext);
   return {
     kind: gate.kind,
@@ -220,11 +231,13 @@ export async function decodeMediaSafely(
     format: gate.format,
     bytes: bytes.slice(),
     displayUri: uri,
-    limitedSanitization: gate.kind === 'video',
+    limitedSanitization: gate.kind === 'video' || gate.kind === 'audio',
     limitationNoteFr:
       gate.kind === 'video'
         ? 'Vidéo : pas de ré-encodage forcé à la réception (limitation Expo/JS).'
-        : null,
+        : gate.kind === 'audio'
+          ? 'Audio : validation magique uniquement — métadonnées conteneur non purgées à la réception.'
+          : null,
   };
 }
 

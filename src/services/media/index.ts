@@ -1,5 +1,19 @@
-export { stripMediaMetadata, stripMp4ContainerMetadata } from './metadataStripper';
-export type { StrippedMedia } from './metadataStripper';
+export {
+  METADATA_FLAG_LABELS_FR,
+  scanMediaMetadata,
+  scanMediaMetadataProgressive,
+  stripMediaMetadata,
+  stripMp4ContainerMetadata,
+} from './metadataStripper';
+export type {
+  MetadataScanFinding,
+  MetadataScanProgressEvent,
+  MetadataScanResult,
+  MetadataScanStep,
+  MetadataScanStepId,
+  MetadataScanStepVerdict,
+  StrippedMedia,
+} from './metadataStripper';
 
 export {
   MEDIA_CHUNK_BYTES,

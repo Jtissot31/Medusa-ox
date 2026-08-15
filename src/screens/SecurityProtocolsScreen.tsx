@@ -1,6 +1,7 @@
 /**
  * Protocoles de sécurité — inventaire honnête des mécanismes réellement câblés
- * dans MEDUSA OX (pas Signal Protocol, pas Tor Browser, pas de ratchet PQ live).
+ * dans MEDUSA OX (pas Signal Protocol, pas Tor Browser).
+ * Double Ratchet hybride PQ = chemin DM live ; dmCrypto en repli migration.
  *
  * Deux lectures parallèles :
  * - Aujourd’hui (web / Expo Go) — ce que l’app fait vraiment
@@ -95,7 +96,7 @@ const CHILD_STEPS: { n: string; title: string; body: string }[] = [
     n: '4',
     title: 'Ton ami ouvre avec sa clé',
     body:
-      'En message privé : secret X25519 + AES-GCM (chemin live). En groupe : Sender Keys. Un Double Ratchet hybride PQ existe dans le code, mais tes messages ne l’utilisent pas encore. Chez toi, le texte peut rester masqué jusqu’à un appui long. Ce n’est pas le protocole Signal.',
+      'En message privé : Double Ratchet hybride PQ (X25519 + ML-KEM-768) sur le chemin live ; repli dmCrypto le temps d’une migration. En groupe : Sender Keys. Chez toi, le texte peut rester masqué jusqu’à un appui long. Ce n’est pas le protocole Signal.',
   },
 ];
 
@@ -119,7 +120,7 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Eye,
     current: {
       plain:
-        'Identifiant public OX-XXX-XXX (ou custom). Le relais indexe HMAC-SHA256(alias, sel serveur) — jamais le texte. Preuve d’appartenance Ed25519. Mode fantôme (PAUSED) coupe les demandes sans effacer l’alias. Le scellement des demandes reste dérivé de l’alias : le connaître permet souvent de les ouvrir.',
+        'Identifiant public OX-XXX-XXX (ou custom). Le relais indexe HMAC-SHA256(key = sel serveur, message = alias lowercase) — jamais le texte. Preuve d’appartenance Ed25519. Mode fantôme (PAUSED) : unsub client + drop enqueue relais. Le scellement des demandes reste dérivé de l’alias : le connaître permet souvent de les ouvrir.',
       etat: 'Actif — HMAC-SHA256 + Ghost Mode',
     },
     native: {
@@ -133,8 +134,8 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: EyeOff,
     current: {
       plain:
-        'Pause ACTIVE ↔ PAUSED sur le relais : plus de nouvelles demandes vers la mailbox HMAC. Les conversations déjà acceptées restent. Ce n’est pas un disparition réseau (le WebSocket peut rester ouvert).',
-      etat: 'Actif — réglage Alias OX-',
+        'Pause ACTIVE ↔ PAUSED : client unsub mailbox + relais refuse d’enfiler (isAliasMailboxActive) tout en ACK oignon (pas de fuite paused vs absent). Conversations déjà acceptées restent. Ce n’est pas une disparition réseau (WebSocket peut rester ouvert).',
+      etat: 'Actif — client + relais (drop enqueue)',
     },
     native: {
       plain: 'Identique. L’état PAUSED est persisté en SecureStore + registre relais.',
@@ -142,31 +143,31 @@ const PROTOCOLS: ProtocolItem[] = [
     },
   },
   {
-    name: 'X25519 ECDH (DM live)',
+    name: 'X25519 ECDH (oignon / bootstrap DM)',
     icon: KeyRound,
     current: {
       plain:
-        'Accord de secret sans l’écrire en clair. Chemin production : Phase 3 dmCrypto (racine DM + AES-GCM). Sert aussi aux couches oignon et au scellement des Sender Keys de groupe. Pas un Double Ratchet, pas de ML-KEM.',
-      etat: 'Actif — DM / oignon / scellement groupe',
+        'Accord de secret sans l’écrire en clair. Sert aux couches oignon, au scellement des Sender Keys de groupe, et au bootstrap/migration dmCrypto tant que le peer n’a pas encore échangé ses clés hybrides. Les DM établis utilisent le Double Ratchet PQ.',
+      etat: 'Actif — oignon / groupes / migration DM',
     },
     native: {
       plain:
-        'Même modèle. La racine DM reste liée à l’identité longue durée + conversationId — prebuild ne câble pas le module PQ.',
-      etat: 'Actif — même dmCrypto, PQ non branché',
+        'Même modèle. La racine DM legacy reste disponible pour compat ; le chat live préfère le ratchet PQ.',
+      etat: 'Actif — dmCrypto en repli, PQ branché',
     },
   },
   {
-    name: 'Double Ratchet hybride PQ (module)',
+    name: 'Double Ratchet hybride PQ (DM live)',
     icon: RefreshCw,
     current: {
       plain:
-        'Code présent : src/crypto/pq-double-ratchet/ (X25519 + ML-KEM-768, combiner HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768), AES-GCM ou XChaCha20, skipped keys, wipeState). Tests unitaires OK. Hooks encryptPqRatchetDm / decryptPqRatchetDm / isPqRatchetEnvelope. messaging.ts n’importe aucun de ces hooks — les DM live restent dmCrypto Phase 3. Ce n’est pas le Signal Protocol (pas de X3DH / prekeys).',
-      etat: 'Parallèle — module + tests · non câblé aux DM live',
+        'Chemin production des DM 1-1 : src/crypto/pq-double-ratchet/ (X25519 + ML-KEM-768, combiner HKDF-Extract(salt, SS_X25519 || SS_ML-KEM768), AES-GCM ou XChaCha20, skipped keys, wipeState). messaging.ts → encryptPqRatchetDm / decryptPqRatchetDm. Init à l’acceptation d’ami. Ce n’est pas le Signal Protocol (pas de X3DH / prekeys).',
+      etat: 'Actif — câblé aux DM live',
     },
     native: {
       plain:
-        'Identique. Prebuild / SQLCipher ne branchent pas le ratchet. Emergency wipe peut zéroïser un état ratchet s’il existait, mais le chat n’en crée pas.',
-      etat: 'Toujours parallèle — pas le chemin production',
+        'Identique. État ratchet en SecureStore ; emergency wipe / duress zéroïse les sessions indexées.',
+      etat: 'Actif — SecureStore + wipe',
     },
   },
   {
@@ -202,8 +203,8 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Layers,
     current: {
       plain:
-        'Routage maison ox-entry → ox-middle → ox-exit sur WebSocket. Chaque couche = X25519 éphémère + HKDF + AES-GCM. Ce n’est pas Tor Browser. En dev, les 3 hops sont souvent le même process.',
-      etat: 'Actif si circuit + relais connectés',
+        'Routage maison ox-entry → ox-middle → ox-exit sur WebSocket. Chaque couche = X25519 éphémère + HKDF + AES-GCM. Ce n’est pas Tor Browser. Dans ce dépôt, les 3 hops sont toujours unwrap dans le même process Fastify (processOnionCircuit).',
+      etat: 'Actif si circuit + relais — in-process',
     },
     native: {
       plain:
@@ -244,7 +245,7 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Inbox,
     current: {
       plain:
-        'La demande part en oignon vers la mailbox HMAC, pas vers une IP. File d’attente locale (pending). Acceptation = échange X25519 + racine DM. Refus silencieux. DM / appels bloqués tant que pas « amis ».',
+        'La demande part en oignon vers la mailbox HMAC, pas vers une IP. File d’attente locale (pending). Acceptation = échange X25519 + racine DM + init ratchet PQ (best-effort ; sinon migration au prochain DM). Refus silencieux. DM / appels bloqués tant que pas « amis ».',
       etat: 'Actif — pending + handshake',
     },
     native: {
@@ -258,7 +259,7 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Route,
     current: {
       plain:
-        'La racine DM tourne (HKDF + époque). Les anciennes époques restent locales pour relire l’historique — ce n’est pas une PFS type Double Ratchet.',
+        'Les DM live utilisent le Double Ratchet PQ (PFS par chaîne). La racine dmCrypto legacy (HKDF + époques) reste pour migration / historique pré-ratchet.',
       etat: 'Actif — rotation configurable',
     },
     native: {
@@ -314,12 +315,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Shield,
     current: {
       plain:
-        'Sortie : strip métadonnées → chunks AES-GCM → blob → enveloppe OXMEDIA:2: (clés seulement) dans le chat E2EE. Entrée : déchiffrement en RAM. Vidéo / DOCX : best-effort, pas de ffmpeg.',
-      etat: 'Actif — v2 (+ legacy v1)',
+        'Chat : strip métadonnées → chunks AES-GCM → blob → enveloppe OXMEDIA:2: (clés seulement). Coffre : VaultImportDispatcher sanitize toujours ON + assert fail-closed → AES-GCM at-rest. Vidéo = remux d’atomes (pas ffmpeg) ; formats non sanitizables refusés.',
+      etat: 'Actif — v2 + vault strip always-on',
     },
     native: {
       plain:
-        'Même pipeline. Prebuild n’embarque pas ffmpeg. Le coffre médias peut s’adosser à la wrap key SQLCipher.',
+        'Même pipeline. Prebuild n’embarque pas ffmpeg. Le coffre médias peut s’adosser à la wrap key SQLCipher. Wipe caches = overwrite sandbox.',
       etat: 'Actif — + vault média SQL possible',
     },
   },
@@ -328,8 +329,8 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: KeyRound,
     current: {
       plain:
-        'Trois emplacements. PIN → PBKDF2 → wrap AES-GCM. Web : wipe OS non fiable. Expo Go : slots OK, leurre DB limité sans SQLCipher.',
-      etat: 'Partiel — web / Expo Go dégradés',
+        'Déverrouillage PIN + garde 3-sur-12 mots. KDF Argon2id v2 (pepper + sel appareil ; legacy PBKDF2 encore lu) → wrap AES-GCM. Pavé LockScreen toujours embrouillé ; wipe à 5 échecs. Web / Expo Go : leurre DB limité sans SQLCipher.',
+      etat: 'Actif — Argon2id · wipe@5 · word guard',
     },
     native: {
       plain:
@@ -370,12 +371,12 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Shield,
     current: {
       plain:
-        'Signalisation AES-GCM (racine DM). Expo Go : pas de react-native-webrtc. Web : média navigateur possible. TURN relay-only (pas STUN).',
-      etat: 'Expo Go : signalisation · Web : média OK',
+        'Signalisation AES-GCM (racine DM). Expo Go : pas de react-native-webrtc. Web : média navigateur possible. ICE par défaut = all (host/srflx possibles) + TURN optionnel — pas relay-only sauf config.',
+      etat: 'Expo Go : signalisation · Web : média OK · ICE all',
     },
     native: {
       plain:
-        'react-native-webrtc après prebuild. Signalisation E2EE + DTLS-SRTP. Sans TURN valide, l’audio peut échouer malgré un ring OK.',
+        'react-native-webrtc après prebuild. Signalisation E2EE + DTLS-SRTP. Sans TURN valide, l’audio peut échouer malgré un ring OK. Policy relay seulement si tu la forces.',
       etat: 'Actif — média + DTLS-SRTP',
     },
   },
@@ -425,7 +426,7 @@ const PROTECTIONS: ProtectionItem[] = [
     label: 'Relais intermédiaire (oignon)',
     current: {
       detail:
-        'En théorie une couche ; en pratique les 3 hops partagent souvent le même process + seeds déterministes.',
+        'En théorie une couche ; dans ce dépôt les 3 hops partagent toujours le même process Fastify + seeds souvent déterministes.',
       coverage: 'partiel',
     },
     native: {
@@ -519,7 +520,7 @@ const PROTECTIONS: ProtectionItem[] = [
     label: 'Compromis identité longue durée (PFS)',
     current: {
       detail:
-        'Racine DM re-dérivable. Module Double Ratchet PQ présent mais non câblé — les DM live n’ont pas de skipped keys ni de ratchet DH.',
+        'Racine DM legacy re-dérivable. Double Ratchet PQ actif sur les DM live (skipped keys + ratchet DH/KEM). Sessions pré-migration encore en dmCrypto jusqu’à l’échange session_init.',
       coverage: 'non',
     },
     native: {
@@ -600,9 +601,9 @@ const PROTECTIONS: ProtectionItem[] = [
 ];
 
 const LIMITATIONS_CURRENT = [
-  'Ce n’est pas le Signal Protocol (pas de X3DH / Double Ratchet / prekeys). Sender Keys = groupes seulement.',
-  'Le module PQ Double Ratchet / ML-KEM-768 existe à côté : il n’est pas branché sur le chat live (dmCrypto Phase 3).',
-  'Ce n’est pas Tor — oignon WebSocket 3 sauts (souvent un seul process en dev). Web : Tor non supporté.',
+  'Ce n’est pas le Signal Protocol (pas de X3DH / prekeys Signal). Sender Keys = groupes seulement.',
+  'Double Ratchet hybride PQ / ML-KEM-768 = chemin DM live (messaging.ts). dmCrypto reste en repli migration.',
+  'Ce n’est pas Tor — oignon WebSocket 3 sauts, unwrap in-process uniquement dans ce dépôt. Web : Tor non supporté.',
   'Train & wagons masque les tailles, pas un adversaire réseau mondial.',
   'HMAC d’alias : sel de protocole / relais, pas un secret par utilisateur. Scellement des demandes encore lié à l’alias.',
   'Rotation d’époques DM : anciennes clés gardées localement → pas de PFS forte.',
@@ -611,7 +612,7 @@ const LIMITATIONS_CURRENT = [
 ];
 
 const LIMITATIONS_NATIVE = [
-  'Toujours pas Signal Protocol. PQ / ML-KEM toujours pas dans le chemin DM live.',
+  'Toujours pas Signal Protocol (pas de X3DH / prekeys Signal). PQ / ML-KEM = DM live via Double Ratchet.',
   'Toujours pas Tor par défaut — oignon maison ; Orbot seulement s’il est vraiment lié.',
   'PFS faible : keyring d’époques + racine DM liée à l’identité longue durée.',
   'HMAC d’alias et scellement contact inchangés (connaître OX-… suffit souvent).',
@@ -623,9 +624,9 @@ const LIMITATIONS_NATIVE = [
 
 const HERO_BY_MODE: Record<EvalMode, string> = {
   current:
-    'Inventaire live web / Expo Go : E2EE X25519 + AES-256-GCM, oignon 3 sauts WebSocket, train & wagons 500 ms, alias OX- en HMAC-SHA256, Ghost Mode, OXMEDIA:2. Double Ratchet / ML-KEM-768 = module + tests, pas le chat. Pas de Signal Protocol, pas de Tor, pas de SQLCipher.',
+    'Inventaire live web / Expo Go : E2EE Double Ratchet PQ (X25519 + ML-KEM-768) sur DM, oignon 3 sauts WebSocket, train & wagons 500 ms, alias OX- en HMAC-SHA256, Ghost Mode, OXMEDIA:2. Pas de Signal Protocol, pas de Tor, pas de SQLCipher.',
   native:
-    'Même pile après prebuild (SQLCipher, FLAG_SECURE, SecureStore HW, VoIP média, Orbot optionnel). Inchangé : pas Signal, oignon ≠ Tor, HMAC d’alias identique, PQ non câblé, PFS faible, forensics / OS hostile hors scope.',
+    'Même pile après prebuild (SQLCipher, FLAG_SECURE, SecureStore HW, VoIP média, Orbot optionnel). Inchangé : pas Signal, oignon ≠ Tor, HMAC d’alias identique, forensics / OS hostile hors scope. PQ ratchet déjà sur le chat live.',
 };
 
 const SUMMARY_BY_MODE: Record<EvalMode, string> = {
@@ -716,7 +717,7 @@ export function SecurityProtocolsScreen({
                 Analyse approfondie · failles & solutions
               </OxText>
               <OxText variant="caption" muted>
-                Protocoles live, angles d’attaque, roadmap P0–P2 — pas d’anonymat 100 %, pas de Signal, Double Ratchet PQ listé mais non câblé.
+                Protocoles live, angles d’attaque, roadmap P0–P2 — pas d’anonymat 100 %, pas de Signal, Double Ratchet PQ actif sur les DM.
               </OxText>
             </View>
           </Pressable>

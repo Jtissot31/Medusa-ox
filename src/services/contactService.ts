@@ -1,32 +1,33 @@
 /**
- * Anonymous alias + blind-index contact requests.
+ * Anonymous OX- alias + blind-index contact requests.
  *
- * ## Salt / pepper strategy
- * Discovery requires that any client who knows an alias can compute the same
- * routing key. We therefore use a **protocol-wide pepper** (client-side
- * domain tag), NOT a per-user salt:
- *
- *   blindIndex = SHA256("MEDUSA-OX-ALIAS-BLIND-v1" ‖ 0x00 ‖ normalize(alias))
- *
- * A per-user salt would either need publishing (linking salt→identity) or make
- * alias search impossible. The pepper is not a secrecy boundary against
- * someone who already knows the alias — it domain-separates hashes and
- * frustrates naive rainbow tables of common usernames without the protocol
- * tag.
- *
- * The relay never stores alias text nor a clear alias↔pubkey map: it only
- * mailboxes by the 64-hex blind index (and separately by network fingerprint
- * for accepted DMs / calls). Regenerating the alias changes the blind index
- * so old findability stops; already-accepted conversations keep using the
- * fingerprint mailbox and are unaffected.
+ * Blind index: HMAC-SHA256(key = Server_Salt, message = alias.toLowerCase()) — plaintext alias
+ * never sent to the relay. Contact requests route to the blind-index mailbox
+ * (Pending_Box_ID) without revealing receiver IP or online status.
  */
-import { sha256 } from '@noble/hashes/sha2.js';
-import * as Crypto from 'expo-crypto';
-
 import type { IdentityKeypair } from '../crypto/keygen';
-import { bytesToHex, utf8 } from '../crypto/bytes';
+import {
+  computeBlindIndex,
+  DEFAULT_ALIAS_SERVER_SALT,
+  formatAliasDisplay,
+  generateRandomAlias,
+  loadOxAliasProfile,
+  normalizeOxAlias,
+  saveOxAliasProfile,
+  subscribeOxAlias,
+  type AliasStatus,
+  type OxAliasProfile,
+} from '../crypto/alias';
 import { setFriendStatus } from '../friends/store';
-import { getRelayClient } from '../network/websocket';
+import {
+  deleteAlias as apiDeleteAlias,
+  ensureAliasRegistered,
+  getAliasServerSalt,
+  refreshAliasMailboxSubscription,
+  regenerateAlias as apiRegenerateAlias,
+  registerAlias,
+  toggleAliasStatus,
+} from './api/AliasService';
 import {
   deviceBoundOptions,
   getSecret,
@@ -34,68 +35,48 @@ import {
   STORE_KEYS,
 } from '../storage/secureStore';
 
-/** Domain-separated pepper — not a per-user secret (see file header). */
-export const ALIAS_BLIND_PEPPER = utf8('MEDUSA-OX-ALIAS-BLIND-v1');
-
-const ALIAS_PREFIXES = [
-  'Ghost',
-  'Shadow',
-  'Phantom',
-  'Cipher',
-  'Onion',
-  'Raven',
-  'Frost',
-  'Echo',
-  'Nova',
-  'Drift',
-  'Velvet',
-  'Quartz',
-  'Nimbus',
-  'Cobalt',
-  'Silent',
-] as const;
+/** @deprecated Use server salt from relay — kept for re-exports. */
+export const ALIAS_BLIND_PEPPER = DEFAULT_ALIAS_SERVER_SALT;
 
 export type AliasProfile = {
   alias: string;
+  status: AliasStatus;
   updatedAt: number;
 };
 
 export type EnvelopeSenderPublicKeys = {
   ed25519PublicKeyHex: string;
   x25519PublicKeyHex: string;
+  /** PQ Double Ratchet hybrid X25519 (session), when advertised. */
+  pqX25519PublicKeyHex?: string;
+  /** PQ Double Ratchet ML-KEM-768 public key, when advertised. */
+  mlKemPublicKeyHex?: string;
 };
 
 export type PendingContactRequest = {
   id: string;
   direction: 'incoming' | 'outgoing';
-  /** Peer-claimed alias (validated pseudonym for UI). */
   peerAlias: string;
-  /** Empty string for outgoing until accept. */
   peerFingerprint: string;
   peerPublicKeys: EnvelopeSenderPublicKeys | null;
   status: 'pending' | 'accepted' | 'ignored';
   createdAt: number;
   conversationId: string | null;
-  /** Target alias we searched (outgoing only). */
   targetAlias: string | null;
-  /**
-   * `friend` = QR / DM OXFRIEND control (conversation already exists).
-   * `alias` = sealed blind-index handshake (default).
-   */
   source?: 'alias' | 'friend';
 };
 
 type ContactRequestMap = Record<string, PendingContactRequest>;
 
-let aliasCache: AliasProfile | null | undefined;
 let requestsCache: ContactRequestMap | null = null;
-const aliasListeners = new Set<(profile: AliasProfile) => void>();
 const requestListeners = new Set<() => void>();
 
-function notifyAlias(profile: AliasProfile): void {
-  for (const listener of aliasListeners) {
-    listener(profile);
-  }
+function toAliasProfile(ox: OxAliasProfile): AliasProfile {
+  return {
+    alias: ox.alias,
+    status: ox.status,
+    updatedAt: ox.updatedAt,
+  };
 }
 
 function notifyRequests(): void {
@@ -104,133 +85,89 @@ function notifyRequests(): void {
   }
 }
 
-/** Normalize to `@Name` form; returns null if invalid. */
+/** Normalize to `OX-…` form; returns null if invalid. */
 export function normalizeAlias(raw: string): string | null {
-  let s = raw.trim();
-  if (!s) {
-    return null;
-  }
-  if (!s.startsWith('@')) {
-    s = `@${s}`;
-  }
-  // @ + 3–24 letters/digits (Unicode letters allowed lightly via \p{L} not in RN — ASCII)
-  if (!/^@[A-Za-z][A-Za-z0-9_]{2,23}$/.test(s)) {
-    return null;
-  }
-  return `@${s.slice(1, 2).toUpperCase()}${s.slice(2)}`;
+  return normalizeOxAlias(raw);
 }
 
-export function formatAliasDisplay(alias: string): string {
-  return normalizeAlias(alias) ?? alias.trim();
-}
-
-/** Unidirectional blind index used as relay mailbox key (64 hex). */
-export function computeBlindIndex(alias: string): string {
-  const normalized = normalizeAlias(alias);
-  if (!normalized) {
-    throw new Error('Alias invalide.');
-  }
-  // SHA256(pepper ‖ 0x00 ‖ alias) — pepper is protocol-wide, not per-user.
-  const payload = new Uint8Array(ALIAS_BLIND_PEPPER.length + 1 + utf8(normalized).length);
-  payload.set(ALIAS_BLIND_PEPPER, 0);
-  payload[ALIAS_BLIND_PEPPER.length] = 0;
-  payload.set(utf8(normalized), ALIAS_BLIND_PEPPER.length + 1);
-  return bytesToHex(sha256(payload));
-}
+export { formatAliasDisplay, computeBlindIndex };
+export type { AliasStatus };
 
 export async function generateAlias(): Promise<string> {
-  const bytes = await Crypto.getRandomBytesAsync(4);
-  const prefix =
-    ALIAS_PREFIXES[bytes[0]! % ALIAS_PREFIXES.length] ?? 'Ghost';
-  const n =
-    ((bytes[1]! << 16) | (bytes[2]! << 8) | bytes[3]!) % 10000;
-  return `@${prefix}${String(n).padStart(4, '0')}`;
-}
-
-async function persistAlias(profile: AliasProfile): Promise<void> {
-  aliasCache = profile;
-  await setSecret(
-    STORE_KEYS.ALIAS_PROFILE,
-    JSON.stringify(profile),
-    deviceBoundOptions(),
-  );
-  notifyAlias(profile);
+  return generateRandomAlias();
 }
 
 export async function getAliasProfile(): Promise<AliasProfile> {
-  if (aliasCache) {
-    return aliasCache;
-  }
-  try {
-    const raw = await getSecret(STORE_KEYS.ALIAS_PROFILE, deviceBoundOptions());
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<AliasProfile>;
-      if (typeof parsed.alias === 'string' && typeof parsed.updatedAt === 'number') {
-        const normalized = normalizeAlias(parsed.alias);
-        if (normalized) {
-          aliasCache = { alias: normalized, updatedAt: parsed.updatedAt };
-          return aliasCache;
-        }
-      }
-    }
-  } catch {
-    /* mint below */
-  }
-  const alias = await generateAlias();
-  const profile: AliasProfile = { alias, updatedAt: Date.now() };
-  await persistAlias(profile);
-  return profile;
+  const salt = await getAliasServerSalt();
+  const ox = await loadOxAliasProfile(salt);
+  return toAliasProfile(ox);
 }
 
 export async function getMyAlias(): Promise<string> {
   return (await getAliasProfile()).alias;
 }
 
-export async function setCustomAlias(raw: string): Promise<AliasProfile> {
-  const alias = normalizeAlias(raw);
+export async function setCustomAlias(
+  raw: string,
+  identity?: IdentityKeypair,
+): Promise<AliasProfile> {
+  const alias = normalizeOxAlias(raw);
   if (!alias) {
     throw new Error(
-      'Alias invalide. Exemple : @Ghost4829 (3–24 caractères alphanumériques).',
+      'Alias invalide. Exemple : OX-849-204 ou OX-VIP-99.',
     );
   }
-  const profile: AliasProfile = { alias, updatedAt: Date.now() };
-  await persistAlias(profile);
-  await refreshAliasMailboxSubscription();
-  return profile;
+  if (identity) {
+    await registerAlias(identity, alias, 'ACTIVE');
+    return getAliasProfile();
+  }
+  const salt = await getAliasServerSalt({ force: true });
+  const ox = await saveOxAliasProfile({ alias, status: 'ACTIVE' }, salt);
+  await refreshAliasMailboxSubscription(ox);
+  return toAliasProfile(ox);
 }
 
-/**
- * Mint a new alias — old blind index stops receiving requests.
- * Accepted DMs (fingerprint mailboxes) are untouched.
- */
-export async function regenerateAlias(): Promise<AliasProfile> {
-  const alias = await generateAlias();
-  const profile: AliasProfile = { alias, updatedAt: Date.now() };
-  await persistAlias(profile);
-  await refreshAliasMailboxSubscription();
-  return profile;
+export async function regenerateAlias(
+  identity?: IdentityKeypair,
+): Promise<AliasProfile> {
+  if (identity) {
+    const current = await getAliasProfile();
+    const ox = await apiRegenerateAlias(identity, current.alias);
+    return toAliasProfile(ox);
+  }
+  const salt = await getAliasServerSalt();
+  const current = await loadOxAliasProfile(salt);
+  const alias = generateRandomAlias();
+  const ox = await saveOxAliasProfile({ alias, status: 'ACTIVE' }, salt);
+  await refreshAliasMailboxSubscription(ox);
+  return toAliasProfile(ox);
 }
 
 export function subscribeAlias(
   listener: (profile: AliasProfile) => void,
 ): () => void {
-  aliasListeners.add(listener);
-  void getAliasProfile().then(listener);
-  return () => {
-    aliasListeners.delete(listener);
-  };
+  return subscribeOxAlias((ox) => {
+    listener(toAliasProfile(ox));
+  });
 }
 
-/** Push current blind index into the relay WS subscription (dual mailbox). */
-export async function refreshAliasMailboxSubscription(): Promise<void> {
-  const profile = await getAliasProfile();
-  const blindIndex = computeBlindIndex(profile.alias);
-  getRelayClient().setBlindIndexes([blindIndex]);
-}
+export { refreshAliasMailboxSubscription };
 
 export async function currentBlindIndexes(): Promise<string[]> {
-  const profile = await getAliasProfile();
-  return [computeBlindIndex(profile.alias)];
+  const salt = await getAliasServerSalt();
+  const ox = await loadOxAliasProfile(salt);
+  if (ox.status !== 'ACTIVE') {
+    return [];
+  }
+  const primary = computeBlindIndex(ox.alias, salt);
+  const indexes = [primary];
+  if (salt !== DEFAULT_ALIAS_SERVER_SALT) {
+    const legacy = computeBlindIndex(ox.alias, DEFAULT_ALIAS_SERVER_SALT);
+    if (legacy !== primary) {
+      indexes.push(legacy);
+    }
+  }
+  return indexes;
 }
 
 function parseRequestMap(raw: string | null): ContactRequestMap {
@@ -326,14 +263,20 @@ export function subscribeContactRequests(listener: () => void): () => void {
   };
 }
 
-export async function warmContactService(): Promise<AliasProfile> {
+export async function warmContactService(
+  identity?: IdentityKeypair,
+): Promise<AliasProfile> {
+  if (identity) {
+    const ox = await ensureAliasRegistered(identity);
+    await loadRequests();
+    return toAliasProfile(ox);
+  }
   const profile = await getAliasProfile();
   await loadRequests();
-  // Dual-subscribe fingerprint + blind mailbox (required to receive alias requests).
   try {
     await refreshAliasMailboxSubscription();
   } catch {
-    /* relay may be offline — connect path retries */
+    /* relay offline */
   }
   return profile;
 }
@@ -363,16 +306,11 @@ export async function recordIncomingContactRequest(params: {
     source: 'alias',
   };
   map[params.id] = next;
-  // Provisional incoming friend row — Contacts stay gated until accept.
   await setFriendStatus(params.peerFingerprint, `pending:${params.id}`, 'incoming');
   await persistRequests(map);
   return next;
 }
 
-/**
- * Mirror a QR / DM OXFRIEND request into "Demandes reçues".
- * Conversation already exists; accept uses sendFriendRequest accept path.
- */
 export async function recordIncomingFriendDmRequest(params: {
   peerFingerprint: string;
   conversationId: string;
@@ -425,36 +363,67 @@ export async function resolveOutgoingOnAccept(
   }
 }
 
-/**
- * Search by alias → sealed contact request to blind-index mailbox.
- * Sender gets no refusal signal if the peer ignores.
- * (Dynamic import avoids a cycle with handshakeSignaling.)
- */
 export async function sendContactRequestByAlias(
   identity: IdentityKeypair,
   targetAliasRaw: string,
 ): Promise<PendingContactRequest> {
-  const targetAlias = normalizeAlias(targetAliasRaw);
+  const targetAlias = normalizeOxAlias(targetAliasRaw);
   if (!targetAlias) {
-    throw new Error('Alias introuvable ou invalide.');
+    throw new Error(
+      'Alias invalide. Exemple : OX-849-204 ou OX-VIP-99.',
+    );
   }
   const myProfile = await getAliasProfile();
-  if (normalizeAlias(myProfile.alias) === targetAlias) {
+  if (normalizeOxAlias(myProfile.alias) === targetAlias) {
     throw new Error('Vous ne pouvez pas vous ajouter vous-même.');
   }
+
+  // Fresh salt before routing — avoids poisoned DEFAULT blind indexes.
+  await getAliasServerSalt({ force: true });
 
   const {
     buildContactRequestInner,
     sendSealedContactRequest,
   } = await import('./handshakeSignaling');
+  const { ensurePendingHybridForRequest } = await import('../network/pqDmSession');
+
+  const requestId = `cr_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+  // PQ hybrid pubs are best-effort — never abort the friend request on PQ failure.
+  let pqHybridPubs:
+    | { x25519PublicKeyHex: string; mlKemPublicKeyHex: string }
+    | undefined;
+  try {
+    pqHybridPubs = await ensurePendingHybridForRequest(requestId);
+  } catch {
+    pqHybridPubs = undefined;
+  }
 
   const inner = buildContactRequestInner({
     identity,
     senderAlias: myProfile.alias,
     targetAlias,
+    requestId,
+    pqHybridPubs,
   });
 
-  await sendSealedContactRequest(identity, targetAlias, inner);
+  try {
+    await sendSealedContactRequest(identity, targetAlias, inner);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (/paus|fantôme|ghost/i.test(msg)) {
+      throw new Error(
+        'Impossible d’envoyer la demande (alias en mode fantôme / en pause).',
+      );
+    }
+    if (
+      /websocket|relais|réseau|network|fetch|timeout|délai|accusé|connect/i.test(
+        msg,
+      )
+    ) {
+      throw e instanceof Error ? e : new Error(msg);
+    }
+    throw new Error(msg || 'Impossible d’envoyer la demande.');
+  }
 
   const map = await loadRequests();
   const record: PendingContactRequest = {
@@ -483,7 +452,6 @@ export async function acceptPendingContactRequest(
     throw new Error('Demande introuvable.');
   }
 
-  // QR / DM friend request — conversation already provisioned.
   if (
     pending.source === 'friend' ||
     (pending.conversationId != null && pending.id.startsWith('friend:'))
@@ -518,10 +486,6 @@ export async function acceptPendingContactRequest(
   return { conversationId };
 }
 
-/**
- * Ignore / refuse — local purge only.
- * NEVER sends a network confirmation (sender sees no failure).
- */
 export async function ignorePendingContactRequest(
   requestId: string,
 ): Promise<void> {
@@ -540,3 +504,37 @@ export async function ignorePendingContactRequest(
   map[requestId] = { ...pending, status: 'ignored' };
   await persistRequests(map);
 }
+
+/** Toggle alias ACTIVE/PAUSED (Ghost Mode) with relay registration. */
+export async function setAliasGhostMode(
+  identity: IdentityKeypair,
+  isActive: boolean,
+): Promise<AliasProfile> {
+  const current = await getAliasProfile();
+  const ox = await toggleAliasStatus(identity, current.alias, isActive);
+  return toAliasProfile(ox);
+}
+
+/** Delete alias — local wipe + relay blind-index drop. */
+export async function removeAlias(
+  identity: IdentityKeypair,
+): Promise<void> {
+  const current = await getAliasProfile();
+  await apiDeleteAlias(identity, current.alias);
+}
+
+/** Register alias on relay (explicit). */
+export async function publishAlias(
+  identity: IdentityKeypair,
+  alias: string,
+  status: Exclude<AliasStatus, 'DELETED'> = 'ACTIVE',
+): Promise<AliasProfile> {
+  await registerAlias(identity, alias, status);
+  return getAliasProfile();
+}
+
+export { ensureAliasRegistered, registerAlias, toggleAliasStatus };
+export {
+  apiDeleteAlias as deleteAlias,
+  apiRegenerateAlias as regenerateAliasWithIdentity,
+};

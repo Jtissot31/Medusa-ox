@@ -3,16 +3,16 @@ import { lockSession } from './sessionLock';
 /**
  * Physiological human keystroke floor (ms). Sustained intervals below this
  * match USB rubber-ducky / injection speeds, not deliberate finger typing.
- * Softened so fast human taps on the virtual keyboard are not dropped.
+ * Softened so fast human taps on the virtual keyboard / numpad are not dropped.
  */
-export const MIN_HUMAN_INTER_KEY_MS = 28;
+export const MIN_HUMAN_INTER_KEY_MS = 18;
 
 /** Consecutive superhuman intervals before hard lock. */
-export const SUPERHUMAN_STREAK_LIMIT = 12;
+export const SUPERHUMAN_STREAK_LIMIT = 20;
 
 /** Keys pressed inside this window with avg IKI below threshold → lock. */
-export const BURST_WINDOW_MS = 280;
-export const BURST_KEY_LIMIT = 16;
+export const BURST_WINDOW_MS = 320;
+export const BURST_KEY_LIMIT = 22;
 
 export type CadenceSample = {
   accepted: boolean;

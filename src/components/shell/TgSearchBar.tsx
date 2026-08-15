@@ -7,12 +7,16 @@ export type TgSearchBarProps = {
   value: string;
   onChangeText: (text: string) => void;
   placeholder?: string;
+  onSubmitEditing?: () => void;
+  returnKeyType?: 'send' | 'search' | 'done' | 'go' | 'next' | 'default';
 };
 
 export function TgSearchBar({
   value,
   onChangeText,
   placeholder = 'Rechercher',
+  onSubmitEditing,
+  returnKeyType = 'search',
 }: TgSearchBarProps) {
   return (
     <View style={styles.wrap}>
@@ -25,7 +29,11 @@ export function TgSearchBar({
         style={styles.input}
         autoCorrect={false}
         autoCapitalize="none"
+        autoComplete="off"
         clearButtonMode="while-editing"
+        returnKeyType={returnKeyType}
+        onSubmitEditing={onSubmitEditing}
+        blurOnSubmit={false}
       />
     </View>
   );

@@ -3,11 +3,16 @@
  */
 import { getConversationRepository } from '../conversations';
 import { generateFunnyContactName } from '../conversations/displayName';
+import { otherMembers } from '../conversations/peers';
 import type { Conversation, ConversationMember } from '../conversations/types';
 import type { ConversationRepository } from '../conversations/repository';
 import type { IdentityKeypair } from '../crypto';
 import { bytesToHex, utf8, wipeBytes } from '../crypto/bytes';
 import { publicKeysHex } from '../crypto/keygen';
+import {
+  deterministicDmConversationId,
+  fingerprintsEqual,
+} from '../crypto/fingerprint';
 import {
   decryptWithSenderKey,
   deriveDmEpochKey,
@@ -22,7 +27,6 @@ import { isBlocked, isBlockedCached, warmBlocklist } from '../moderation';
 import { applyInboundFriendControl } from '../friends/inbound';
 import { isFriendControlMessage } from '../friends/controlMessage';
 import { loadFriends } from '../friends/store';
-import { fingerprintsEqual } from '../crypto/fingerprint';
 import {
   decryptionEpochCandidates,
   getSessionKeyRotationState,
@@ -37,8 +41,71 @@ import { deviceBoundOptions, setSecret, STORE_KEYS } from '../storage/secureStor
 import { buildCircuit, getActiveCircuit } from './circuit';
 import { decryptDmPayload, encryptDmPayload, wipeKey } from './dmCrypto';
 import { parseSealedEnvelope, wrapOnionPacket } from './onion';
+import {
+  envelopeHasPqRatchet,
+  identityResyncMessageFr,
+  isUsableSessionInit,
+  notePeerSessionInit,
+  PQ_RATCHET_PLACEHOLDER_CIPHER,
+  PQ_RATCHET_PLACEHOLDER_NONCE,
+  prepareOutboundDmCrypto,
+  tryDecryptInboundPqDm,
+} from './pqDmSession';
 import type { DeliveryBlob, SealedMessageEnvelope } from './types';
 import { getRelayClient } from './websocket';
+
+const IDENTITY_RESYNC_FR = identityResyncMessageFr();
+
+export type IngestFailure = {
+  conversationId?: string;
+  messageFr: string;
+};
+
+type IngestFailureListener = (failure: IngestFailure) => void;
+
+const ingestFailureListeners = new Set<IngestFailureListener>();
+
+/** UI subscribe — decrypt / identity failures that used to be silent-dropped. */
+export function subscribeIngestFailures(
+  listener: IngestFailureListener,
+): () => void {
+  ingestFailureListeners.add(listener);
+  return () => {
+    ingestFailureListeners.delete(listener);
+  };
+}
+
+function emitIngestFailure(failure: IngestFailure): void {
+  for (const listener of ingestFailureListeners) {
+    try {
+      listener(failure);
+    } catch {
+      /* listener errors must not break ingest */
+    }
+  }
+}
+
+/** Serialize concurrent Hub/Detail/IncomingCallHost delivery handlers (PQ ratchet). */
+let ingestChain: Promise<unknown> = Promise.resolve();
+
+function assertDmConversationIdentity(
+  localFingerprint: string,
+  peerFingerprint: string,
+  conversationId: string,
+): void {
+  const expected = deterministicDmConversationId(
+    localFingerprint,
+    peerFingerprint,
+  );
+  if (expected !== conversationId) {
+    throw new Error(IDENTITY_RESYNC_FR);
+  }
+}
+
+function isBenignDuplicateDecrypt(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return /déjà traité/i.test(msg);
+}
 
 function randomMessageId(): string {
   return `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
@@ -338,6 +405,11 @@ export async function ensureCircuitAndConnect(
   const client = getRelayClient();
   let blindIndexes: string[] = [];
   try {
+    const { invalidateAliasServerSaltCache } = await import(
+      '../services/api/AliasService'
+    );
+    // Relay is reachable — drop any offline DEFAULT salt poison.
+    invalidateAliasServerSaltCache();
     const { currentBlindIndexes } = await import('../services/contactService');
     blindIndexes = await currentBlindIndexes();
   } catch {
@@ -400,17 +472,21 @@ export async function sendConversationMessage(
 
   const client = getRelayClient();
 
-  const peers = conversation.members.filter(
-    (m) => m.fingerprint !== identity.fingerprint,
-  );
+  const peers = otherMembers(conversation, identity.fingerprint);
   if (peers.length === 0) {
     throw new Error('Aucun correspondant — finalisez l’échange de clés.');
   }
 
   if (conversation.kind === 'dm') {
+    const peer = peers[0]!;
+    assertDmConversationIdentity(
+      identity.fingerprint,
+      peer.fingerprint,
+      conversationId,
+    );
     if (!isFriendControlMessage(text) && !isKeyEpochControlMessage(text)) {
       const { getFriendStatus } = await import('../friends/store');
-      const status = await getFriendStatus(peers[0]!.fingerprint);
+      const status = await getFriendStatus(peer.fingerprint);
       if (status !== 'friends') {
         throw new Error(
           'Handshake requis — le contact doit accepter la demande avant de discuter.',
@@ -450,22 +526,55 @@ export async function sendConversationMessage(
     );
     const senderKeys = publicKeysHex(identity);
     try {
-      const sealed = await encryptDmForSend(root, plaintext);
-      const envelope: SealedMessageEnvelope = {
-        v: 1,
+      const pqPrepared = await prepareOutboundDmCrypto({
         conversationId,
-        senderFingerprint: identity.fingerprint,
-        kind: 'dm',
-        messageId,
-        createdAt: now,
-        ciphertextHex: sealed.ciphertextHex,
-        nonceHex: sealed.nonceHex,
-        keyEpoch: sealed.keyEpoch > 0 ? sealed.keyEpoch : undefined,
-        senderPublicKeys: {
-          ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
-          x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
-        },
-      };
+        localFingerprint: identity.fingerprint,
+        peerFingerprint: peer.fingerprint,
+        text,
+      });
+
+      let envelope: SealedMessageEnvelope;
+      if (pqPrepared.mode === 'pq-ratchet' && pqPrepared.pqRatchet) {
+        envelope = {
+          v: 1,
+          conversationId,
+          senderFingerprint: identity.fingerprint,
+          kind: 'dm',
+          messageId,
+          createdAt: now,
+          ciphertextHex: PQ_RATCHET_PLACEHOLDER_CIPHER,
+          nonceHex: PQ_RATCHET_PLACEHOLDER_NONCE,
+          pqRatchet: pqPrepared.pqRatchet,
+          pqSessionInit: pqPrepared.pqSessionInit,
+          senderPublicKeys: {
+            ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
+            x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
+            pqX25519PublicKeyHex: pqPrepared.pqSessionInit.x25519PublicKeyHex,
+            mlKemPublicKeyHex: pqPrepared.pqSessionInit.mlKemPublicKeyHex,
+          },
+        };
+      } else {
+        // Migration: classic dmCrypto body + advertise PQ session_init.
+        const sealed = await encryptDmForSend(root, plaintext);
+        envelope = {
+          v: 1,
+          conversationId,
+          senderFingerprint: identity.fingerprint,
+          kind: 'dm',
+          messageId,
+          createdAt: now,
+          ciphertextHex: sealed.ciphertextHex,
+          nonceHex: sealed.nonceHex,
+          keyEpoch: sealed.keyEpoch > 0 ? sealed.keyEpoch : undefined,
+          pqSessionInit: pqPrepared.pqSessionInit,
+          senderPublicKeys: {
+            ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
+            x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
+            pqX25519PublicKeyHex: pqPrepared.pqSessionInit.x25519PublicKeyHex,
+            mlKemPublicKeyHex: pqPrepared.pqSessionInit.mlKemPublicKeyHex,
+          },
+        };
+      }
 
       const cell = await wrapOnionPacket(circuit, peer.fingerprint, envelope);
       try {
@@ -558,9 +667,26 @@ export async function ingestDeliveryBlobs(
   identity: IdentityKeypair,
   blobs: DeliveryBlob[],
 ): Promise<ChatMessage[]> {
+  const run = () => ingestDeliveryBlobsUnlocked(identity, blobs);
+  const next = ingestChain.then(run, run);
+  ingestChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
+async function ingestDeliveryBlobsUnlocked(
+  identity: IdentityKeypair,
+  blobs: DeliveryBlob[],
+): Promise<ChatMessage[]> {
   const convRepo = getConversationRepository();
   const msgRepo = getMessageRepository();
   if (!convRepo || !msgRepo) {
+    emitIngestFailure({
+      messageFr:
+        'Coffre messages indisponible — impossible de recevoir pour le moment.',
+    });
     return [];
   }
 
@@ -590,6 +716,14 @@ export async function ingestDeliveryBlobs(
           ? await ensureInboundDmConversation(identity, envelope, convRepo)
           : await convRepo.getConversation(envelope.conversationId);
       if (!conversation) {
+        const msgFr =
+          envelope.kind === 'dm'
+            ? IDENTITY_RESYNC_FR
+            : 'Message reçu pour une conversation inconnue — ignoré.';
+        emitIngestFailure({
+          conversationId: envelope.conversationId,
+          messageFr: msgFr,
+        });
         if (__DEV__) {
           console.warn(
             '[relay] drop blob — no conversation',
@@ -606,6 +740,10 @@ export async function ingestDeliveryBlobs(
           fingerprintsEqual(m.fingerprint, envelope.senderFingerprint),
         );
         if (!peer) {
+          emitIngestFailure({
+            conversationId: envelope.conversationId,
+            messageFr: IDENTITY_RESYNC_FR,
+          });
           if (__DEV__) {
             console.warn(
               '[relay] drop DM — sender missing from members after heal',
@@ -614,26 +752,84 @@ export async function ingestDeliveryBlobs(
           }
           continue;
         }
-        const root = deriveDmRootKey(
-          identity.x25519SecretKey,
-          peer.x25519PublicKeyHex,
-          envelope.conversationId,
-        );
-        const rotation = await getSessionKeyRotationState();
-        const candidates = decryptionEpochCandidates(
-          rotation,
-          envelope.keyEpoch,
-        );
+
         try {
-          const pt = decryptDmWithKeyring(
-            root,
-            envelope.ciphertextHex,
-            envelope.nonceHex,
-            candidates,
+          assertDmConversationIdentity(
+            identity.fingerprint,
+            peer.fingerprint,
+            envelope.conversationId,
           );
-          body = new TextDecoder().decode(pt);
-        } finally {
-          wipeKey(root);
+        } catch (e) {
+          emitIngestFailure({
+            conversationId: envelope.conversationId,
+            messageFr:
+              e instanceof Error ? e.message : IDENTITY_RESYNC_FR,
+          });
+          continue;
+        }
+
+        if (
+          envelope.pqSessionInit &&
+          isUsableSessionInit(envelope.pqSessionInit)
+        ) {
+          await notePeerSessionInit(
+            envelope.conversationId,
+            envelope.pqSessionInit,
+          );
+        }
+
+        try {
+          const pqBody = await tryDecryptInboundPqDm({
+            conversationId: envelope.conversationId,
+            localFingerprint: identity.fingerprint,
+            peerFingerprint: peer.fingerprint,
+            pqRatchet: envelope.pqRatchet,
+            pqSessionInit: envelope.pqSessionInit,
+          });
+
+          if (pqBody != null) {
+            body = pqBody;
+          } else if (envelopeHasPqRatchet(envelope)) {
+            throw new Error('Échec déchiffrement PQ ratchet.');
+          } else {
+            const root = deriveDmRootKey(
+              identity.x25519SecretKey,
+              peer.x25519PublicKeyHex,
+              envelope.conversationId,
+            );
+            const rotation = await getSessionKeyRotationState();
+            const candidates = decryptionEpochCandidates(
+              rotation,
+              envelope.keyEpoch,
+            );
+            try {
+              const pt = decryptDmWithKeyring(
+                root,
+                envelope.ciphertextHex,
+                envelope.nonceHex,
+                candidates,
+              );
+              body = new TextDecoder().decode(pt);
+            } finally {
+              wipeKey(root);
+            }
+          }
+        } catch (e) {
+          if (isBenignDuplicateDecrypt(e)) {
+            continue;
+          }
+          const msgFr =
+            e instanceof Error && e.message.trim()
+              ? e.message
+              : 'Impossible de déchiffrer le message reçu.';
+          emitIngestFailure({
+            conversationId: envelope.conversationId,
+            messageFr: msgFr,
+          });
+          if (__DEV__) {
+            console.warn('[relay] drop undecryptable DM', e);
+          }
+          continue;
         }
       } else {
         const sk = await convRepo.getSenderKey(
@@ -641,6 +837,11 @@ export async function ingestDeliveryBlobs(
           envelope.senderFingerprint,
         );
         if (!sk || envelope.messageNumber == null) {
+          emitIngestFailure({
+            conversationId: envelope.conversationId,
+            messageFr:
+              'Message de groupe illisible (Sender Key manquante).',
+          });
           continue;
         }
         const { plaintext, nextRecord } = decryptWithSenderKey(
@@ -674,12 +875,17 @@ export async function ingestDeliveryBlobs(
           if (__DEV__) {
             console.warn('[friends] applyInboundFriendControl failed', e);
           }
+          emitIngestFailure({
+            conversationId: envelope.conversationId,
+            messageFr:
+              'Demande d’ami reçue mais non appliquée — tirez pour actualiser.',
+          });
           // Friend status may already be persisted; Actualiser syncs the UI mirror.
         }
       }
 
       const message = await msgRepo.insertMessage({
-        id: blob.id,
+        id: envelope.messageId ?? blob.id,
         conversationId: envelope.conversationId,
         senderFingerprint: envelope.senderFingerprint,
         body,
@@ -695,10 +901,17 @@ export async function ingestDeliveryBlobs(
         void sendDeliveryAck(identity, conversation, envelope).catch(() => {});
       }
     } catch (e) {
+      if (isBenignDuplicateDecrypt(e)) {
+        continue;
+      }
+      const msgFr =
+        e instanceof Error && e.message.trim()
+          ? e.message
+          : 'Message reçu illisible — ignoré.';
+      emitIngestFailure({ messageFr: msgFr });
       if (__DEV__) {
         console.warn('[relay] drop undecryptable blob', e);
       }
-      // Drop undecryptable / foreign blobs silently in production.
     }
   }
 

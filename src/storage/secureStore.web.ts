@@ -1,6 +1,9 @@
 /**
- * Web dev fallback — localStorage + in-memory. NOT hardware-backed.
- * Native builds use secureStore.ts (Keychain / Keystore).
+ * Web dev fallback — localStorage + sessionStorage + in-memory.
+ * NOT hardware-backed. Native builds use secureStore.ts (Keychain / Keystore).
+ *
+ * Prefer localStorage (survives full reload). If unavailable (private mode),
+ * fall back to sessionStorage (survives soft reload in the same tab) then RAM.
  */
 export const STORE_KEYS = {
   DB_WRAP_KEY: 'ox.db.wrap.v1',
@@ -12,6 +15,8 @@ export const STORE_KEYS = {
   IDENTITY_OT_ACTIVE: 'ox.identity.ot.active.v1',
   IDENTITY_QR_PREFS: 'ox.identity.qr.prefs.v1',
   ALIAS_PROFILE: 'ox.alias.profile.v1',
+  /** Must match native secureStore — missing this minted a new OX- alias every load. */
+  OX_ALIAS_PROFILE: 'ox.alias.ox.v2',
   CONTACT_REQUESTS: 'ox.contacts.pending.v1',
   SESSION_KEY_ROTATION: 'ox.crypto.session.rotation.v1',
 } as const;
@@ -51,32 +56,65 @@ function storageKey(key: string): string {
 }
 
 function readFromWebStorage(key: string): string | null {
+  const sk = storageKey(key);
   try {
     if (typeof localStorage !== 'undefined') {
-      return localStorage.getItem(storageKey(key));
+      const v = localStorage.getItem(sk);
+      if (v != null) {
+        return v;
+      }
     }
   } catch {
-    // Private mode / SSR — fall through to memory.
+    // Private mode / SSR — try sessionStorage.
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      const v = sessionStorage.getItem(sk);
+      if (v != null) {
+        return v;
+      }
+    }
+  } catch {
+    // ignore
   }
   return memoryFallback.get(key) ?? null;
 }
 
 function writeToWebStorage(key: string, value: string): void {
+  const sk = storageKey(key);
+  let persisted = false;
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.setItem(storageKey(key), value);
-      return;
+      localStorage.setItem(sk, value);
+      persisted = true;
     }
   } catch {
-    // Quota / private mode — fall through to memory.
+    // Quota / private mode.
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(sk, value);
+      persisted = true;
+    }
+  } catch {
+    // ignore
   }
   memoryFallback.set(key, value);
+  void persisted;
 }
 
 function removeFromWebStorage(key: string): void {
+  const sk = storageKey(key);
   try {
     if (typeof localStorage !== 'undefined') {
-      localStorage.removeItem(storageKey(key));
+      localStorage.removeItem(sk);
+    }
+  } catch {
+    // ignore
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(sk);
     }
   } catch {
     // ignore

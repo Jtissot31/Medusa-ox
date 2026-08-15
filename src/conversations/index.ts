@@ -20,4 +20,9 @@ export {
   normalizeDisplayName,
   resolveConversationTitle,
 } from './displayName';
+export {
+  dmPeerOf,
+  mergeConversationMembers,
+  otherMembers,
+} from './peers';
 export type { ConversationRepository, VaultBackend } from './repository';

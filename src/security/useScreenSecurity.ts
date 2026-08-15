@@ -2,6 +2,11 @@ import { useEffect, useState } from 'react';
 import { AppState, Platform, type AppStateStatus } from 'react-native';
 
 import {
+  loadDefensePreferences,
+  subscribeDefensePreferences,
+} from './defensePreferences';
+import { isDefenseFeatureEnabled } from './defenseToggle';
+import {
   disableScreenSecurity,
   enableScreenSecurity,
   subscribeScreenshot,
@@ -20,20 +25,37 @@ const WEB_SECURITY: ScreenSecurityState = {
 };
 
 /**
- * Enables FLAG_SECURE / iOS capture shield for the lifetime of the host,
+ * Enables FLAG_SECURE / iOS capture shield when screen-capture defense is on,
  * plus a JS mask when the app is not active (App Switcher / background).
  * Skipped entirely on web so no overlay or native module blocks the UI.
  */
 export function useScreenSecurity(): ScreenSecurityState {
   const isWeb = Platform.OS === 'web';
+  const [enabled, setEnabled] = useState(() =>
+    isDefenseFeatureEnabled('screen-capture'),
+  );
   const [nativeReady, setNativeReady] = useState(false);
   const [appSwitcherMasked, setAppSwitcherMasked] = useState(
-    !isWeb && AppState.currentState !== 'active',
+    !isWeb && enabled && AppState.currentState !== 'active',
   );
   const [screenshotPulse, setScreenshotPulse] = useState(false);
 
   useEffect(() => {
-    if (isWeb) {
+    void loadDefensePreferences().then((prefs) => {
+      setEnabled(Boolean(prefs['screen-capture']) && !isWeb);
+    });
+    return subscribeDefensePreferences((prefs) => {
+      setEnabled(Boolean(prefs['screen-capture']) && !isWeb);
+    });
+  }, [isWeb]);
+
+  useEffect(() => {
+    if (isWeb || !enabled) {
+      setNativeReady(false);
+      setAppSwitcherMasked(false);
+      if (!isWeb) {
+        void disableScreenSecurity();
+      }
       return;
     }
 
@@ -55,6 +77,7 @@ export function useScreenSecurity(): ScreenSecurityState {
     const appSub = AppState.addEventListener('change', (next: AppStateStatus) => {
       setAppSwitcherMasked(next !== 'active');
     });
+    setAppSwitcherMasked(AppState.currentState !== 'active');
 
     return () => {
       cancelled = true;
@@ -62,11 +85,15 @@ export function useScreenSecurity(): ScreenSecurityState {
       appSub.remove();
       void disableScreenSecurity();
     };
-  }, [isWeb]);
+  }, [isWeb, enabled]);
 
   if (isWeb) {
     return WEB_SECURITY;
   }
 
-  return { nativeReady, appSwitcherMasked, screenshotPulse };
+  return {
+    nativeReady: enabled && nativeReady,
+    appSwitcherMasked: enabled && appSwitcherMasked,
+    screenshotPulse: enabled && screenshotPulse,
+  };
 }

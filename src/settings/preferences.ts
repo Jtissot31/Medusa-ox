@@ -17,7 +17,7 @@ export type SettingsPreferences = {
 const DEFAULTS: SettingsPreferences = {
   locale: 'fr',
   notificationsEnabled: true,
-  biometricLockPreferred: true,
+  biometricLockPreferred: false,
 };
 
 let cache: SettingsPreferences | null = null;

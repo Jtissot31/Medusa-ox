@@ -6,7 +6,13 @@ import {
   useEffect,
   useMemo,
 } from 'react';
-import { StyleSheet, View, type StyleProp, type ViewStyle } from 'react-native';
+import {
+  Platform,
+  StyleSheet,
+  View,
+  type StyleProp,
+  type ViewStyle,
+} from 'react-native';
 import { Gesture, GestureDetector } from 'react-native-gesture-handler';
 import Animated, {
   cancelAnimation,
@@ -29,10 +35,10 @@ export const MASK_MS = 40;
  */
 export const REVEAL_MOVE_SLOP_PX = 10;
 /**
- * Extra vertical px around each registered row band. Covers fat-finger misses and
- * residual gaps; when several bands overlap, nearest center wins.
+ * Extra vertical px around each registered row band when using list-level
+ * Y hit-testing. Fat-finger misses + residual gaps; nearest center wins overlaps.
  */
-export const REVEAL_HIT_BAND_SLOP_PX = 6;
+export const REVEAL_HIT_BAND_SLOP_PX = 24;
 /** Brief arm delay so a scroll flick never flashes content. */
 export const REVEAL_ARM_MS = 45;
 
@@ -41,13 +47,17 @@ export type ChatViewportRevealContextValue = {
   revealedMessageId: SharedValue<string>;
   /** 0 = masked, 1 = revealed (only the targeted message reads this). */
   revealProgress: SharedValue<number>;
-  /** Register/unregister a full-width message row for press-Y hit testing. */
-  registerBubble: (id: string, view: View | null) => void;
+  /**
+   * Optional: register full-width rows for list-level press-Y hit testing.
+   * Prefer per-row gestures (default under this context); registration is for
+   * fallback / tests only.
+   */
+  registerBubble?: (id: string, view: View | null) => void;
 };
 
 /**
- * Chat-list reveal: press Y selects one message; only that row unmasks.
- * Provided by ConversationDetailScreen while the finger is down on the list.
+ * Chat-list reveal: each message row owns its full-width hit target.
+ * Provided by ConversationDetailScreen while browsing the thread.
  */
 export const ChatViewportRevealContext =
   createContext<ChatViewportRevealContextValue | null>(null);
@@ -97,13 +107,33 @@ function clearReveal(
   remaskValue(revealProgress);
 }
 
+type WindowBand = { y: number; h: number };
+
+/**
+ * Read view window Y/height in the same coordinate space as RNGH `absoluteY`
+ * (viewport / client coords). On web, `measureInWindow` is deferred via
+ * setTimeout — use sync `getBoundingClientRect` instead.
+ */
+function readViewWindowBand(view: View): WindowBand | null {
+  if (Platform.OS === 'web') {
+    const node = view as unknown as {
+      getBoundingClientRect?: () => { top: number; height: number };
+    };
+    if (typeof node.getBoundingClientRect === 'function') {
+      const rect = node.getBoundingClientRect();
+      return { y: rect.top, h: rect.height };
+    }
+  }
+  return null;
+}
+
 /**
  * Press-to-reveal that yields to Native scroll: movement past
  * {@link REVEAL_MOVE_SLOP_PX} fails the gesture, remasks, and does not capture pan.
  * Compose with `Gesture.Native()` via Simultaneous so FlatList keeps scrolling.
  *
- * On press, `onPressY` resolves which registered bubble contains that window Y
- * and arms reveal for that message only.
+ * Prefer per-row gestures under {@link ChatViewportRevealContext}. This list-level
+ * helper remains for fallback hit-testing via {@link armViewportRevealAtY}.
  */
 export function createViewportRevealGesture(
   opts: {
@@ -114,8 +144,12 @@ export function createViewportRevealGesture(
     armed: SharedValue<number>;
     /** 1 = allow reveal, 0 = blocked (e.g. global force-mask). */
     enabled: SharedValue<number>;
-    /** JS: measure bubbles and arm reveal for the row under pressY. */
-    onPressY: (pressY: number) => void;
+    /**
+     * JS: resolve which row owns this press.
+     * Prefer passing gesture-local Y (`touch.y`) plus a list host ref into
+     * {@link armViewportRevealAtY}; absoluteY alone is fragile across web/native.
+     */
+    onPressY: (pressY: number, pressLocalY: number) => void;
   },
 ) {
   const slop2 = REVEAL_MOVE_SLOP_PX * REVEAL_MOVE_SLOP_PX;
@@ -141,7 +175,7 @@ export function createViewportRevealGesture(
       opts.armed.value = 1;
       state.begin();
       state.activate();
-      runOnJS(opts.onPressY)(t.absoluteY);
+      runOnJS(opts.onPressY)(t.absoluteY, t.y);
     })
     .onTouchesMove((e, state) => {
       'worklet';
@@ -193,11 +227,10 @@ export function remaskViewportReveal(
 }
 
 /**
- * Resolve which registered full-width row band matches window Y, then arm reveal
- * for that message only. Uses an expanded vertical band ({@link REVEAL_HIT_BAND_SLOP_PX})
- * and nearest-center tie-break so presses in empty list padding / beside the bubble
- * still hit the message at that height — never every message.
- * No-ops if the press was already cancelled (`armed` cleared) before measures finish.
+ * Resolve which registered full-width row matches press Y, then arm reveal.
+ * Uses list-local coordinates when `listHost` is provided (pressLocalY + host
+ * window origin) so web/native absoluteY quirks cannot shift hits downward.
+ * Nearest vertical center wins within an expanded band.
  */
 export function armViewportRevealAtY(
   pressY: number,
@@ -206,6 +239,10 @@ export function armViewportRevealAtY(
     armed: SharedValue<number>;
     revealedMessageId: SharedValue<string>;
     revealProgress: SharedValue<number>;
+    /** GestureDetector / list wrapper — enables local-Y hit testing. */
+    listHost?: View | null;
+    /** Touch Y relative to listHost (RNGH `touch.y`). Preferred over pressY. */
+    pressLocalY?: number;
   },
 ) {
   const entries = [...deps.bubbleRefs.entries()];
@@ -215,9 +252,8 @@ export function armViewportRevealAtY(
 
   type Band = { id: string; y: number; h: number };
   const bands: Band[] = [];
-  let pending = entries.length;
 
-  const finish = () => {
+  const finish = (pressLocal: number) => {
     if (!deps.armed.value) {
       return;
     }
@@ -230,24 +266,15 @@ export function armViewportRevealAtY(
       if (h <= 0) {
         continue;
       }
-      const top = y;
-      const bottom = y + h;
-      let dist: number;
-      if (pressY >= top && pressY < bottom) {
-        dist = 0;
-      } else if (pressY < top) {
-        dist = top - pressY;
-      } else {
-        dist = pressY - bottom;
-      }
-      if (dist > slop) {
+      const center = y + h / 2;
+      const centerDist = Math.abs(pressLocal - center);
+      // Own the vertical span of the row plus generous slop; overlaps → nearest center.
+      const maxDist = h / 2 + slop;
+      if (centerDist > maxDist) {
         continue;
       }
-      // Prefer inside band (dist 0), then closer edge, then closer vertical center.
-      const centerDist = Math.abs(pressY - (y + h / 2));
-      const score = dist * 10_000 + centerDist;
-      if (score < bestScore) {
-        bestScore = score;
+      if (centerDist < bestScore) {
+        bestScore = centerDist;
         hitId = id;
       }
     }
@@ -264,22 +291,61 @@ export function armViewportRevealAtY(
     }
   };
 
-  for (const [id, view] of entries) {
-    view.measureInWindow((_x, y, _w, h) => {
-      bands.push({ id, y, h });
-      pending -= 1;
-      if (pending === 0) {
-        finish();
+  const pushBand = (id: string, y: number, h: number) => {
+    bands.push({ id, y, h });
+  };
+
+  const host = deps.listHost ?? null;
+  const hostSync = host ? readViewWindowBand(host) : null;
+  const useLocal =
+    typeof deps.pressLocalY === 'number' && (hostSync != null || host != null);
+  const pressLocalFallback = deps.pressLocalY;
+
+  // Fast sync path (web): getBoundingClientRect matches RNGH clientY / local Y.
+  if (Platform.OS === 'web') {
+    const hostY = hostSync?.y ?? 0;
+    for (const [id, view] of entries) {
+      const band = readViewWindowBand(view);
+      if (!band) {
+        continue;
       }
+      pushBand(id, useLocal ? band.y - hostY : band.y, band.h);
+    }
+    const pressLocal = useLocal
+      ? (pressLocalFallback as number)
+      : pressY;
+    finish(pressLocal);
+    return;
+  }
+
+  // Native: measure host + rows in the same window space, then compare local Y.
+  const runNative = (hostY: number) => {
+    let pending = entries.length;
+    for (const [id, view] of entries) {
+      view.measureInWindow((_x, y, _w, h) => {
+        pushBand(id, useLocal ? y - hostY : y, h);
+        pending -= 1;
+        if (pending === 0) {
+          finish(useLocal ? (pressLocalFallback as number) : pressY);
+        }
+      });
+    }
+  };
+
+  if (host && useLocal) {
+    host.measureInWindow((_x, hostY) => {
+      runNative(hostY);
     });
+  } else {
+    runNative(0);
   }
 }
 
 /**
  * Continuous masking: bubble chrome stays visible; text/media stay blank until
- * revealed. Prefer chat-level `ChatViewportRevealContext` (press on the list
- * reveals only the message row under the finger). Falls back to per-bubble hold
- * when no context is present.
+ * revealed. Under `ChatViewportRevealContext`, each full-width row owns its
+ * press target (left AND right of the bubble) — native hit-testing picks the
+ * row, so opposite-side presses cannot jump to the message below.
  */
 export function HoldToRevealMessage({
   children,
@@ -338,12 +404,102 @@ export function HoldToRevealMessage({
     if (forceMasked) {
       armed.value = 0;
       remaskValue(localReveal);
+      if (useViewportReveal) {
+        remaskViewportReveal(revealProgress, revealedMessageId);
+      }
     }
-  }, [forceMasked, enabled, force, localEnabled, localReveal, armed]);
+  }, [
+    forceMasked,
+    enabled,
+    force,
+    localEnabled,
+    localReveal,
+    armed,
+    useViewportReveal,
+    revealedMessageId,
+    revealProgress,
+  ]);
 
   const fireLongPress = () => {
     onLongPressAction?.();
   };
+
+  /** Per-row viewport reveal: this row's id only — no Y→message mapping. */
+  const viewportRowGesture = useMemo(() => {
+    const slop2 = REVEAL_MOVE_SLOP_PX * REVEAL_MOVE_SLOP_PX;
+    return Gesture.Manual()
+      .enabled(
+        enabled && !forceMasked && useViewportReveal && Boolean(messageId),
+      )
+      .shouldCancelWhenOutside(false)
+      .cancelsTouchesInView(false)
+      .onTouchesDown((e, state) => {
+        'worklet';
+        if (!localEnabled.value || force.value || !targetIdSv.value) {
+          state.fail();
+          return;
+        }
+        const t = e.allTouches[0];
+        if (!t) {
+          state.fail();
+          return;
+        }
+        startX.value = t.absoluteX;
+        startY.value = t.absoluteY;
+        armed.value = 1;
+        state.begin();
+        state.activate();
+        revealedMessageId.value = targetIdSv.value;
+        armRevealValue(revealProgress);
+      })
+      .onTouchesMove((e, state) => {
+        'worklet';
+        if (!armed.value) {
+          return;
+        }
+        const t = e.allTouches[0];
+        if (!t) {
+          return;
+        }
+        const dx = t.absoluteX - startX.value;
+        const dy = t.absoluteY - startY.value;
+        if (dx * dx + dy * dy > slop2) {
+          armed.value = 0;
+          clearReveal(revealProgress, revealedMessageId);
+          state.fail();
+        }
+      })
+      .onTouchesUp((_e, state) => {
+        'worklet';
+        armed.value = 0;
+        clearReveal(revealProgress, revealedMessageId);
+        state.end();
+      })
+      .onTouchesCancelled((_e, state) => {
+        'worklet';
+        armed.value = 0;
+        clearReveal(revealProgress, revealedMessageId);
+        state.fail();
+      })
+      .onFinalize(() => {
+        'worklet';
+        armed.value = 0;
+        clearReveal(revealProgress, revealedMessageId);
+      });
+  }, [
+    enabled,
+    forceMasked,
+    useViewportReveal,
+    messageId,
+    localEnabled,
+    force,
+    startX,
+    startY,
+    armed,
+    targetIdSv,
+    revealedMessageId,
+    revealProgress,
+  ]);
 
   /** Per-bubble fallback when not under a chat list provider. */
   const revealGesture = useMemo(() => {
@@ -426,7 +582,11 @@ export function HoldToRevealMessage({
     });
 
   const composed = useViewportReveal
-    ? actionGesture
+    ? Gesture.Simultaneous(
+        viewportRowGesture,
+        actionGesture,
+        Gesture.Native(),
+      )
     : Gesture.Simultaneous(revealGesture, actionGesture, Gesture.Native());
 
   const contentStyle = useAnimatedStyle(() => {
@@ -486,15 +646,11 @@ export function HoldToRevealMessage({
       collapsable={false}
       testID={testID}
     >
-      {/* Full-bleed scaffold so measureInWindow covers empty space beside the bubble. */}
+      {/* Full-bleed scaffold so the row layout box stays full-width for hits. */}
       <View style={styles.hitFill} pointerEvents="none" />
       {body}
     </View>
   );
-
-  if (!onLongPressAction && useViewportReveal) {
-    return row;
-  }
 
   return <GestureDetector gesture={composed}>{row}</GestureDetector>;
 }

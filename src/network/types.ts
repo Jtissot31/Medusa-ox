@@ -39,6 +39,16 @@ export type Circuit = {
 export type EnvelopeSenderPublicKeys = {
   ed25519PublicKeyHex: string;
   x25519PublicKeyHex: string;
+  /** PQ Double Ratchet hybrid X25519 (session), when advertised. */
+  pqX25519PublicKeyHex?: string;
+  /** PQ Double Ratchet ML-KEM-768 public key, when advertised. */
+  mlKemPublicKeyHex?: string;
+};
+
+/** PQ Double Ratchet wire attachment on sealed DM envelopes. */
+export type PqRatchetEnvelopeWire = {
+  protocol: 'pq-double-ratchet-v1';
+  wireJson: string;
 };
 
 /** End-to-end sealed envelope — relays must not parse beyond opacity. */
@@ -63,6 +73,22 @@ export type SealedMessageEnvelope = {
    * stay in the local keyring so prior ciphertext remains decryptable.
    */
   keyEpoch?: number;
+  /**
+   * Live 1-1 DM body sealed with PQ Double Ratchet.
+   * When set, ciphertextHex/nonceHex may be placeholders (`00`).
+   */
+  pqRatchet?: PqRatchetEnvelopeWire;
+  /**
+   * Hybrid session_init advertisement (bootstrap / migration / first ratchet msg).
+   */
+  pqSessionInit?: {
+    v: 1;
+    kind: 'session_init';
+    conversationId: string;
+    x25519PublicKeyHex: string;
+    mlKemPublicKeyHex: string;
+    cipher: 'aes-gcm' | 'xchacha20';
+  };
 };
 
 export type RelayConnectionState =
@@ -83,5 +109,7 @@ export type RelayClientEvent =
   | { type: 'circuit'; circuit: Circuit | null }
   | { type: 'delivery'; blobs: DeliveryBlob[] }
   | { type: 'forward_ack'; hops: string[] }
+  | { type: 'pong'; t: number }
   | { type: 'call_signal'; ciphertextHex: string; nonceHex: string }
+  | { type: 'relay_migration'; signal: Record<string, unknown> }
   | { type: 'error'; message: string };

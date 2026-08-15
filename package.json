@@ -9,9 +9,13 @@
     "@noble/curves": "^2.3.0",
     "@noble/ed25519": "^3.1.0",
     "@noble/hashes": "^2.3.0",
+    "@noble/post-quantum": "^0.7.0",
     "@scure/bip39": "^2.3.0",
     "babel-preset-expo": "~54.0.10",
     "expo": "~54.0.36",
+    "expo-asset": "~12.0.13",
+    "expo-audio": "~1.1.1",
+    "expo-blur": "~15.0.8",
     "expo-camera": "~17.0.10",
     "expo-clipboard": "~8.0.8",
     "expo-constants": "~18.0.13",
@@ -28,6 +32,7 @@
     "expo-screen-capture": "~8.0.9",
     "expo-secure-store": "~15.0.8",
     "expo-sensors": "~15.0.8",
+    "expo-sharing": "~14.0.8",
     "expo-sqlite": "~16.0.10",
     "expo-status-bar": "~3.0.9",
     "expo-video": "~3.0.16",
@@ -48,7 +53,9 @@
     "tor-proxy": "file:./modules/tor-proxy"
   },
   "devDependencies": {
+    "@types/node": "^26.2.0",
     "@types/react": "~19.1.10",
+    "tsx": "^4.23.12",
     "typescript": "~5.9.2"
   },
   "scripts": {
@@ -62,6 +69,8 @@
     "prebuild:android": "expo prebuild --platform android",
     "adb:reverse": "adb reverse tcp:8081 tcp:8081 && adb reverse tcp:8787 tcp:8787 && adb reverse tcp:3478 tcp:3478",
     "typecheck": "tsc --noEmit",
+    "test": "tsx --test __tests__/**/*.test.ts",
+    "test:pq-ratchet": "tsx --test __tests__/pq-double-ratchet.test.ts __tests__/pq-dm-messaging.test.ts __tests__/pq-protocol-e2e.test.ts",
     "relay:install": "npm install --prefix relay",
     "relay:start": "npm run start --prefix relay",
     "relay:typecheck": "npm run typecheck --prefix relay"

@@ -56,3 +56,14 @@ export {
   parseKeyEpochControl,
 } from './keyEpochControl';
 export type { KeyEpochControlPayload } from './keyEpochControl';
+
+export {
+  executeEmergencyWipe,
+  signalRemotePurge,
+  wipeAllPqRatchetSessions,
+} from './EmergencyWipe';
+export type {
+  EmergencyWipeOptions,
+  RemotePurgeRequest,
+  RemotePurgeResult,
+} from './EmergencyWipe';

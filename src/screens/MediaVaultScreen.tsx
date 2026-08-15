@@ -31,7 +31,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Eye,
   FileText,
   Folder,
   FolderPlus,
@@ -49,6 +48,7 @@ import { LiquidGlassToolbar } from '../components/vault/LiquidGlassToolbar';
 import { VaultCropEditor, type VaultCropEditorHandle } from '../components/vault/VaultCropEditor';
 import { VaultMetadataAnalyserOverlay } from '../components/vault/VaultMetadataAnalyserOverlay';
 import { VaultVoiceRecordSheet } from '../components/vault/VaultVoiceRecordSheet';
+import { VaultZoomablePreview } from '../components/vault/VaultZoomablePreview';
 import { floatingTabBarReservedHeight } from '../components/shell';
 import { OxListRow, OxText } from '../components/ui';
 import {
@@ -166,17 +166,6 @@ function formatScannedAtFr(scannedAt: number | null | undefined): string | null 
   } catch {
     return null;
   }
-}
-
-function metadataSummaryLabel(residueTotal: number, itemsWithResidue: number): string {
-  if (residueTotal === 0) {
-    return 'Métadonnées : Propre';
-  }
-  const itemPart =
-    itemsWithResidue === 1
-      ? '1 média concerné'
-      : `${itemsWithResidue} médias concernés`;
-  return `Métadonnées résiduelles : ${residueTotal} · ${itemPart}`;
 }
 
 type MetadataStatusPillProps = {
@@ -315,8 +304,8 @@ export function MediaVaultScreen({
   const [createFolderOpen, setCreateFolderOpen] = useState(false);
   const [createFolderName, setCreateFolderName] = useState('');
   const [creatingFolder, setCreatingFolder] = useState(false);
-  /** Audio tab: mic + import. Fichiers: create folder + import + mic + camera. Other: import + mic + camera. */
-  const fabCount = filter === 'audio' ? 2 : filter === 'file' ? 4 : 3;
+  /** Audio tab: mic + import. Media/Fichiers: import + mic + camera (create folder lives in Fichiers library chrome). */
+  const fabCount = filter === 'audio' ? 2 : 3;
   const fabStackHeight = FAB_SIZE * fabCount + FAB_GAP * Math.max(0, fabCount - 1);
   const scrollBottom = Math.max(
     contentBottomPad ?? 0,
@@ -434,14 +423,6 @@ export function MediaVaultScreen({
     filesInCurrentFolderCount === 0 &&
     childFoldersInCurrentCount === 0;
 
-  const residueTotal = useMemo(
-    () => items.reduce((sum, item) => sum + (item.metadataResidueCount ?? 0), 0),
-    [items],
-  );
-  const itemsWithResidue = useMemo(
-    () => items.filter((item) => (item.metadataResidueCount ?? 0) > 0).length,
-    [items],
-  );
   const residueItems = useMemo(
     () => items.filter((item) => (item.metadataResidueCount ?? 0) > 0),
     [items],
@@ -1257,45 +1238,6 @@ export function MediaVaultScreen({
       <View style={styles.header}>
         <View style={styles.headerTitleBlock}>
           <Text style={styles.brand}>Coffre médias</Text>
-          {!loading && items.length > 0 ? (
-            <View style={styles.metaHeaderStatusRow}>
-              <MetadataStatusPill
-                residueCount={residueTotal}
-                onPress={() => setMetadataModalOpen(true)}
-              />
-              {residueTotal > 0 ? (
-                <Text
-                  style={styles.metaHeaderStatusHint}
-                  accessibilityRole="text"
-                  accessibilityLabel={metadataSummaryLabel(
-                    residueTotal,
-                    itemsWithResidue,
-                  )}
-                >
-                  {itemsWithResidue === 1
-                    ? '1 média concerné'
-                    : `${itemsWithResidue} médias concernés`}
-                </Text>
-              ) : null}
-            </View>
-          ) : null}
-          <View style={styles.stripRow}>
-            <View style={styles.stripLabelBlock}>
-              <Text style={styles.stripLabel}>Supprimer métadonnées</Text>
-              <Text style={styles.stripHint} accessibilityRole="text">
-                Strip EXIF / GPS à l’import (toujours actif)
-              </Text>
-              <Pressable
-                onPress={() => setMetadataModalOpen(true)}
-                style={styles.metaViewLink}
-                accessibilityRole="button"
-                accessibilityLabel="Voir les métadonnées"
-              >
-                <Eye size={14} color={colors.primary} />
-                <Text style={styles.metaViewLinkText}>Voir les métadonnées</Text>
-              </Pressable>
-            </View>
-          </View>
         </View>
         <View style={styles.segmentTrack}>
           {FILTERS.map((tab) => {
@@ -1319,50 +1261,68 @@ export function MediaVaultScreen({
           })}
         </View>
         {filter === 'file' ? (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.fileBreadcrumbRow}
-            style={styles.fileBreadcrumbScroll}
-          >
-            <Pressable
-              onPress={() => navigateToFolder(null)}
-              accessibilityRole="button"
-              accessibilityLabel="Racine des fichiers"
-              style={styles.fileBreadcrumbChip}
-            >
-              <Text
-                style={[
-                  styles.fileBreadcrumbText,
-                  currentFolderId == null && styles.fileBreadcrumbTextActive,
+          <View style={styles.fileLibraryChrome}>
+            {!selectionMode ? (
+              <Pressable
+                onPress={openCreateFolder}
+                style={({ pressed }) => [
+                  styles.fileLibraryNewFolder,
+                  pressed && styles.fabPressed,
                 ]}
+                accessibilityRole="button"
+                accessibilityLabel="Créer un dossier"
               >
-                /
-              </Text>
-            </Pressable>
-            {folderBreadcrumb.map((crumb, index) => (
-              <View key={crumb.id} style={styles.fileBreadcrumbSeg}>
-                <Text style={styles.fileBreadcrumbSep}>/</Text>
-                <Pressable
-                  onPress={() => navigateToFolder(crumb.id)}
-                  accessibilityRole="button"
-                  accessibilityLabel={crumb.name}
-                  style={styles.fileBreadcrumbChip}
+                <FolderPlus size={16} color={colors.primary} strokeWidth={2.25} />
+                <Text style={styles.fileLibraryNewFolderText} numberOfLines={1}>
+                  Créer un dossier
+                </Text>
+              </Pressable>
+            ) : null}
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              contentContainerStyle={styles.fileBreadcrumbRow}
+              style={styles.fileBreadcrumbScroll}
+            >
+              <Pressable
+                onPress={() => navigateToFolder(null)}
+                accessibilityRole="button"
+                accessibilityLabel="Racine des fichiers"
+                style={styles.fileBreadcrumbChip}
+              >
+                <Text
+                  style={[
+                    styles.fileBreadcrumbText,
+                    currentFolderId == null && styles.fileBreadcrumbTextActive,
+                  ]}
                 >
-                  <Text
-                    style={[
-                      styles.fileBreadcrumbText,
-                      index === folderBreadcrumb.length - 1 &&
-                        styles.fileBreadcrumbTextActive,
-                    ]}
-                    numberOfLines={1}
+                  /
+                </Text>
+              </Pressable>
+              {folderBreadcrumb.map((crumb, index) => (
+                <View key={crumb.id} style={styles.fileBreadcrumbSeg}>
+                  <Text style={styles.fileBreadcrumbSep}>/</Text>
+                  <Pressable
+                    onPress={() => navigateToFolder(crumb.id)}
+                    accessibilityRole="button"
+                    accessibilityLabel={crumb.name}
+                    style={styles.fileBreadcrumbChip}
                   >
-                    {crumb.name}
-                  </Text>
-                </Pressable>
-              </View>
-            ))}
-          </ScrollView>
+                    <Text
+                      style={[
+                        styles.fileBreadcrumbText,
+                        index === folderBreadcrumb.length - 1 &&
+                          styles.fileBreadcrumbTextActive,
+                      ]}
+                      numberOfLines={1}
+                    >
+                      {crumb.name}
+                    </Text>
+                  </Pressable>
+                </View>
+              ))}
+            </ScrollView>
+          </View>
         ) : null}
       </View>
 
@@ -1601,20 +1561,6 @@ export function MediaVaultScreen({
           </>
         ) : filter === 'file' ? (
           <>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="Créer un dossier"
-              onPress={openCreateFolder}
-              style={({ pressed }) => [
-                styles.fab,
-                styles.fabSecondary,
-                { bottom: fabBottom + (FAB_SIZE + FAB_GAP) * 3 },
-                pressed && styles.fabPressed,
-              ]}
-            >
-              <FolderPlus size={26} strokeWidth={2.25} color={colors.text} />
-            </Pressable>
-
             <Pressable
               accessibilityRole="button"
               accessibilityLabel="Importer un fichier"
@@ -2534,11 +2480,6 @@ function MediaViewerContent({
     return null;
   }
 
-  const mediaFrameStyle: StyleProp<ViewStyle> = {
-    width: winW,
-    height: winH,
-  };
-
   return (
     <View
       style={styles.viewerStage}
@@ -2546,9 +2487,20 @@ function MediaViewerContent({
     >
       {item.kind === 'video' ? (
         <>
-          <View style={[styles.viewerMediaFrame, mediaFrameStyle]}>
+          <VaultZoomablePreview
+            resetKey={item.id}
+            width={winW}
+            height={winH}
+            onToggleChrome={onToggleChrome}
+            onSwipeNext={onSwipeNext}
+            onSwipePrev={onSwipePrev}
+            enableAlbumSwipe={false}
+            enableChromeTap={false}
+            style={styles.viewerMediaFrame}
+            accessibilityRole="none"
+          >
             <VaultVideoPlayer uri={uri} style={styles.viewerMedia} />
-          </View>
+          </VaultZoomablePreview>
           <GestureDetector gesture={videoEdgeSwipeLeft}>
             <View
               style={styles.viewerSwipeEdgeLeft}
@@ -2572,23 +2524,23 @@ function MediaViewerContent({
           />
         </>
       ) : (
-        <GestureDetector gesture={swipeGesture}>
-          <View style={[styles.viewerMediaFrame, mediaFrameStyle]}>
-            <Pressable
-              style={styles.viewerMedia}
-              onPress={onToggleChrome}
-              accessibilityRole="image"
-              accessibilityLabel="Photo chiffrée"
-              accessibilityHint={`Afficher ou masquer les commandes. ${swipeA11yHint}`}
-            >
-              <Image
-                source={{ uri }}
-                style={styles.viewerMedia}
-                resizeMode="contain"
-              />
-            </Pressable>
-          </View>
-        </GestureDetector>
+        <VaultZoomablePreview
+          resetKey={item.id}
+          width={winW}
+          height={winH}
+          onToggleChrome={onToggleChrome}
+          onSwipeNext={onSwipeNext}
+          onSwipePrev={onSwipePrev}
+          style={styles.viewerMediaFrame}
+          accessibilityLabel="Photo chiffrée"
+          accessibilityHint={`Pincer pour zoomer. Double-tap pour réinitialiser. Afficher ou masquer les commandes. ${swipeA11yHint}`}
+        >
+          <Image
+            source={{ uri }}
+            style={styles.viewerMedia}
+            resizeMode="contain"
+          />
+        </VaultZoomablePreview>
       )}
     </View>
   );
@@ -2750,17 +2702,6 @@ const styles = StyleSheet.create({
     fontFamily: typography.fontFamilyHeavy,
     letterSpacing: -0.4,
   },
-  metaHeaderStatusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: space.sm,
-    flexWrap: 'wrap',
-  },
-  metaHeaderStatusHint: {
-    color: colors.warning,
-    fontSize: typography.meta,
-    fontFamily: typography.fontFamilyMedium,
-  },
   metaStatusPill: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -2789,47 +2730,6 @@ const styles = StyleSheet.create({
   },
   metaStatusPillTextWarn: {
     color: colors.warning,
-  },
-  stripRow: {
-    marginTop: space.xs,
-  },
-  stripLabelBlock: {
-    gap: 2,
-  },
-  stripLabel: {
-    color: colors.text,
-    fontSize: typography.meta,
-    fontFamily: typography.fontFamilySemi,
-  },
-  stripHint: {
-    color: colors.textMuted,
-    fontSize: typography.meta,
-    fontFamily: typography.fontFamilyMedium,
-  },
-  metaViewLink: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginTop: 6,
-    alignSelf: 'flex-start',
-    paddingVertical: 2,
-  },
-  metaViewLinkInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    paddingVertical: 2,
-    paddingHorizontal: 2,
-  },
-  metaViewLinkText: {
-    color: colors.primary,
-    fontSize: typography.meta,
-    fontFamily: typography.fontFamilySemi,
-  },
-  metaViewLinkSubtle: {
-    color: colors.textMuted,
-    fontSize: 11,
-    fontFamily: typography.fontFamilyMedium,
   },
   metaSheet: {
     maxHeight: '80%',
@@ -2978,8 +2878,32 @@ const styles = StyleSheet.create({
     fontSize: typography.meta,
     fontFamily: typography.fontFamilySemi,
   },
-  fileBreadcrumbScroll: {
+  fileLibraryChrome: {
     marginTop: space.sm,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: space.sm,
+    minHeight: 36,
+  },
+  fileLibraryNewFolder: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    flexShrink: 0,
+    paddingHorizontal: space.sm,
+    paddingVertical: 6,
+    borderRadius: radius.button,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surfaceElevated,
+  },
+  fileLibraryNewFolderText: {
+    color: colors.primary,
+    fontSize: typography.meta,
+    fontFamily: typography.fontFamilySemi,
+  },
+  fileBreadcrumbScroll: {
+    flex: 1,
     maxHeight: 36,
   },
   fileBreadcrumbRow: {

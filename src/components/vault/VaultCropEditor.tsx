@@ -55,6 +55,8 @@ type Corner = 'nw' | 'ne' | 'sw' | 'se';
 
 const MIN_CROP_PX = 48;
 const HANDLE = 22;
+/** Touch target larger than the visible knob. */
+const HANDLE_HIT = 44;
 /** Absolute floor — real min is dynamic so the image always covers the crop. */
 const ZOOM_FLOOR = 0.05;
 const ZOOM_MAX = 8;
@@ -65,6 +67,58 @@ const AnimatedImage = Animated.createAnimatedComponent(Image);
 function clamp(n: number, min: number, max: number): number {
   'worklet';
   return Math.max(min, Math.min(max, n));
+}
+
+/**
+ * Free-ratio corner resize: width and height move independently (no aspect lock).
+ */
+function resizeCropFree(
+  corner: Corner,
+  dx: number,
+  dy: number,
+  start: Rect,
+  boxW: number,
+  boxH: number,
+): Rect {
+  'worklet';
+  let x = start.x;
+  let y = start.y;
+  let w = start.w;
+  let h = start.h;
+  if (corner === 'nw') {
+    x += dx;
+    y += dy;
+    w -= dx;
+    h -= dy;
+  } else if (corner === 'ne') {
+    y += dy;
+    w += dx;
+    h -= dy;
+  } else if (corner === 'sw') {
+    x += dx;
+    w -= dx;
+    h += dy;
+  } else {
+    w += dx;
+    h += dy;
+  }
+  if (w < MIN_CROP_PX) {
+    if (corner === 'nw' || corner === 'sw') {
+      x = start.x + start.w - MIN_CROP_PX;
+    }
+    w = MIN_CROP_PX;
+  }
+  if (h < MIN_CROP_PX) {
+    if (corner === 'nw' || corner === 'ne') {
+      y = start.y + start.h - MIN_CROP_PX;
+    }
+    h = MIN_CROP_PX;
+  }
+  w = clamp(w, MIN_CROP_PX, boxW);
+  h = clamp(h, MIN_CROP_PX, boxH);
+  x = clamp(x, 0, boxW - w);
+  y = clamp(y, 0, boxH - h);
+  return { x, y, w, h };
 }
 
 function fitScale(boxW: number, boxH: number, natW: number, natH: number): number {
@@ -166,6 +220,7 @@ function defaultCrop(box: Size, img: Rect): Rect {
 }
 
 function clampCropToStage(crop: Rect, box: Size): Rect {
+  'worklet';
   const w = clamp(crop.w, MIN_CROP_PX, box.w);
   const h = clamp(crop.h, MIN_CROP_PX, box.h);
   const x = clamp(crop.x, 0, box.w - w);
@@ -215,15 +270,23 @@ export function VaultCropEditor({
   const cropWSv = useSharedValue(0);
   const cropHSv = useSharedValue(0);
 
+  /** Captured at corner-drag begin (UI thread — avoid React refs in worklets). */
+  const dragStartX = useSharedValue(0);
+  const dragStartY = useSharedValue(0);
+  const dragStartW = useSharedValue(0);
+  const dragStartH = useSharedValue(0);
+  const resizingSv = useSharedValue(0);
+
   useEffect(() => {
     cropRef.current = crop;
-    if (crop) {
+    // Don't clobber live handle drag with a stale React commit.
+    if (crop && resizingSv.value === 0) {
       cropXSv.value = crop.x;
       cropYSv.value = crop.y;
       cropWSv.value = crop.w;
       cropHSv.value = crop.h;
     }
-  }, [crop, cropHSv, cropWSv, cropXSv, cropYSv]);
+  }, [crop, cropHSv, cropWSv, cropXSv, cropYSv, resizingSv]);
 
   useEffect(() => {
     boxRef.current = box;
@@ -458,70 +521,72 @@ export function VaultCropEditor({
     };
   }, [confirm, editorRef, reset, zoomIn, zoomOut]);
 
-  const resizeCropBy = useCallback(
-    (corner: Corner, dx: number, dy: number, start: Rect) => {
-      const b = boxRef.current;
-      if (b.w <= 0) {
-        return;
-      }
-      let { x, y, w, h } = start;
-      if (corner === 'nw') {
-        x += dx;
-        y += dy;
-        w -= dx;
-        h -= dy;
-      } else if (corner === 'ne') {
-        y += dy;
-        w += dx;
-        h -= dy;
-      } else if (corner === 'sw') {
-        x += dx;
-        w -= dx;
-        h += dy;
-      } else {
-        w += dx;
-        h += dy;
-      }
-      if (w < MIN_CROP_PX) {
-        if (corner === 'nw' || corner === 'sw') {
-          x = start.x + start.w - MIN_CROP_PX;
-        }
-        w = MIN_CROP_PX;
-      }
-      if (h < MIN_CROP_PX) {
-        if (corner === 'nw' || corner === 'ne') {
-          y = start.y + start.h - MIN_CROP_PX;
-        }
-        h = MIN_CROP_PX;
-      }
-      const next = clampCropToStage({ x, y, w, h }, b);
-      setCrop(next);
-      ensureImageCoversCrop(next);
-    },
-    [ensureImageCoversCrop],
-  );
-
-  const dragStartRef = useRef<Rect | null>(null);
+  const commitCropFromShared = useCallback(() => {
+    const next = clampCropToStage(
+      {
+        x: cropXSv.value,
+        y: cropYSv.value,
+        w: cropWSv.value,
+        h: cropHSv.value,
+      },
+      boxRef.current,
+    );
+    cropRef.current = next;
+    setCrop(next);
+    ensureImageCoversCrop(next);
+  }, [cropHSv, cropWSv, cropXSv, cropYSv, ensureImageCoversCrop]);
 
   const makeCornerGesture = useCallback(
     (corner: Corner) =>
       Gesture.Pan()
+        .maxPointers(1)
+        .minDistance(0)
+        .hitSlop(12)
         .onBegin(() => {
-          dragStartRef.current = cropRef.current;
+          resizingSv.value = 1;
+          dragStartX.value = cropXSv.value;
+          dragStartY.value = cropYSv.value;
+          dragStartW.value = cropWSv.value;
+          dragStartH.value = cropHSv.value;
         })
         .onUpdate((e) => {
-          const start = dragStartRef.current;
-          if (!start) {
-            return;
-          }
-          runOnJS(resizeCropBy)(
+          // Free ratio: dx/dy change width and height independently (no aspect lock).
+          const next = resizeCropFree(
             corner,
             e.translationX,
             e.translationY,
-            start,
+            {
+              x: dragStartX.value,
+              y: dragStartY.value,
+              w: dragStartW.value,
+              h: dragStartH.value,
+            },
+            boxW.value,
+            boxH.value,
           );
+          cropXSv.value = next.x;
+          cropYSv.value = next.y;
+          cropWSv.value = next.w;
+          cropHSv.value = next.h;
+        })
+        .onFinalize(() => {
+          resizingSv.value = 0;
+          runOnJS(commitCropFromShared)();
         }),
-    [resizeCropBy],
+    [
+      boxH,
+      boxW,
+      commitCropFromShared,
+      cropHSv,
+      cropWSv,
+      cropXSv,
+      cropYSv,
+      dragStartH,
+      dragStartW,
+      dragStartX,
+      dragStartY,
+      resizingSv,
+    ],
   );
 
   const nwGesture = useMemo(() => makeCornerGesture('nw'), [makeCornerGesture]);
@@ -679,6 +744,53 @@ export function VaultCropEditor({
     };
   });
 
+  const dimTopStyle = useAnimatedStyle(() => ({
+    left: 0,
+    top: 0,
+    right: 0,
+    height: Math.max(0, cropYSv.value),
+  }));
+  const dimBottomStyle = useAnimatedStyle(() => ({
+    left: 0,
+    top: cropYSv.value + cropHSv.value,
+    right: 0,
+    bottom: 0,
+  }));
+  const dimLeftStyle = useAnimatedStyle(() => ({
+    left: 0,
+    top: cropYSv.value,
+    width: Math.max(0, cropXSv.value),
+    height: cropHSv.value,
+  }));
+  const dimRightStyle = useAnimatedStyle(() => ({
+    left: cropXSv.value + cropWSv.value,
+    top: cropYSv.value,
+    right: 0,
+    height: cropHSv.value,
+  }));
+  const cropFrameStyle = useAnimatedStyle(() => ({
+    left: cropXSv.value,
+    top: cropYSv.value,
+    width: cropWSv.value,
+    height: cropHSv.value,
+  }));
+  const nwHandleStyle = useAnimatedStyle(() => ({
+    left: cropXSv.value - HANDLE_HIT / 2,
+    top: cropYSv.value - HANDLE_HIT / 2,
+  }));
+  const neHandleStyle = useAnimatedStyle(() => ({
+    left: cropXSv.value + cropWSv.value - HANDLE_HIT / 2,
+    top: cropYSv.value - HANDLE_HIT / 2,
+  }));
+  const swHandleStyle = useAnimatedStyle(() => ({
+    left: cropXSv.value - HANDLE_HIT / 2,
+    top: cropYSv.value + cropHSv.value - HANDLE_HIT / 2,
+  }));
+  const seHandleStyle = useAnimatedStyle(() => ({
+    left: cropXSv.value + cropWSv.value - HANDLE_HIT / 2,
+    top: cropYSv.value + cropHSv.value - HANDLE_HIT / 2,
+  }));
+
   if (!visible || !sourceUri) {
     return null;
   }
@@ -686,19 +798,13 @@ export function VaultCropEditor({
   const corners: Array<{
     corner: Corner;
     gesture: ReturnType<typeof Gesture.Pan>;
-    cx: number;
-    cy: number;
+    style: object;
   }> = crop
     ? [
-        { corner: 'nw', gesture: nwGesture, cx: crop.x, cy: crop.y },
-        { corner: 'ne', gesture: neGesture, cx: crop.x + crop.w, cy: crop.y },
-        { corner: 'sw', gesture: swGesture, cx: crop.x, cy: crop.y + crop.h },
-        {
-          corner: 'se',
-          gesture: seGesture,
-          cx: crop.x + crop.w,
-          cy: crop.y + crop.h,
-        },
+        { corner: 'nw', gesture: nwGesture, style: nwHandleStyle },
+        { corner: 'ne', gesture: neGesture, style: neHandleStyle },
+        { corner: 'sw', gesture: swGesture, style: swHandleStyle },
+        { corner: 'se', gesture: seGesture, style: seHandleStyle },
       ]
     : [];
 
@@ -731,80 +837,41 @@ export function VaultCropEditor({
 
         {ready && crop ? (
           <View style={StyleSheet.absoluteFill} pointerEvents="box-none">
-            <View
+            <Animated.View
               pointerEvents="none"
-              style={[
-                styles.dim,
-                { left: 0, top: 0, right: 0, height: Math.max(0, crop.y) },
-              ]}
+              style={[styles.dim, dimTopStyle]}
             />
-            <View
+            <Animated.View
               pointerEvents="none"
-              style={[
-                styles.dim,
-                {
-                  left: 0,
-                  top: crop.y + crop.h,
-                  right: 0,
-                  bottom: 0,
-                },
-              ]}
+              style={[styles.dim, dimBottomStyle]}
             />
-            <View
+            <Animated.View
               pointerEvents="none"
-              style={[
-                styles.dim,
-                {
-                  left: 0,
-                  top: crop.y,
-                  width: Math.max(0, crop.x),
-                  height: crop.h,
-                },
-              ]}
+              style={[styles.dim, dimLeftStyle]}
             />
-            <View
+            <Animated.View
               pointerEvents="none"
-              style={[
-                styles.dim,
-                {
-                  left: crop.x + crop.w,
-                  top: crop.y,
-                  right: 0,
-                  height: crop.h,
-                },
-              ]}
+              style={[styles.dim, dimRightStyle]}
             />
 
-            <View
+            <Animated.View
               pointerEvents="none"
-              style={[
-                styles.cropFrame,
-                {
-                  left: crop.x,
-                  top: crop.y,
-                  width: crop.w,
-                  height: crop.h,
-                },
-              ]}
+              style={[styles.cropFrame, cropFrameStyle]}
             >
               <View style={styles.gridH} />
               <View style={[styles.gridH, { top: '66.66%' }]} />
               <View style={styles.gridV} />
               <View style={[styles.gridV, { left: '66.66%' }]} />
-            </View>
+            </Animated.View>
 
-            {corners.map(({ corner, gesture, cx, cy }) => (
+            {corners.map(({ corner, gesture, style }) => (
               <GestureDetector key={corner} gesture={gesture}>
-                <View
-                  style={[
-                    styles.handle,
-                    {
-                      left: cx - HANDLE / 2,
-                      top: cy - HANDLE / 2,
-                    },
-                  ]}
+                <Animated.View
+                  style={[styles.handleHit, style]}
                   accessibilityLabel={`Poignée ${corner}`}
-                />
+                >
+                  <View style={styles.handleKnob} />
+                </Animated.View>
               </GestureDetector>
             ))}
           </View>
@@ -865,15 +932,21 @@ const styles = StyleSheet.create({
     width: StyleSheet.hairlineWidth,
     backgroundColor: 'rgba(255, 255, 255, 0.35)',
   },
-  handle: {
+  handleHit: {
     position: 'absolute',
+    width: HANDLE_HIT,
+    height: HANDLE_HIT,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 4,
+  },
+  handleKnob: {
     width: HANDLE,
     height: HANDLE,
     borderRadius: HANDLE / 2,
     backgroundColor: colors.text,
     borderWidth: 2,
     borderColor: colors.primary,
-    zIndex: 4,
   },
   hint: {
     position: 'absolute',

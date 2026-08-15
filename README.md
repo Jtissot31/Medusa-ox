@@ -377,6 +377,11 @@ Inventaire in-app : **Profil → Protocoles** et **Analyse approfondie**. Miroir
 
 ## Documentation
 
+### Parcours E2E d’un message (crypto)
+
+**Start here for the live DM crypto path.**  
+[`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md) — saisie → chiffrement PQ/classic → oignon → WebSocket → decrypt → UI (evidence-based, file/line references).
+
 | Doc | Purpose |
 |-----|---------|
 | [`docs/SECURITY_HARDENING_BRIEF_FOR_AI.md`](docs/SECURITY_HARDENING_BRIEF_FOR_AI.md) | Threat model, inventory, gaps, hardening roadmap |

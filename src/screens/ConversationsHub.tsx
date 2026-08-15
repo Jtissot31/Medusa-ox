@@ -46,6 +46,7 @@ import {
 import { getMessageRepository, type ChatMessage } from '../messages';
 import {
   ensureCircuitAndConnect,
+  ensureDecoyTrafficStarted,
   ensureRelaySubscribed,
   getRelayClient,
   subscribeIngestFailures,
@@ -208,6 +209,8 @@ export function ConversationsHub({
           return;
         }
         setIdentity(id);
+        // Train & wagons metronome — vault-open path (WS onopen also startTransport).
+        ensureDecoyTrafficStarted();
         await warmFriends();
         // Register alias + subscribe blind mailbox with identity (not warm-only).
         await warmContactService(id);

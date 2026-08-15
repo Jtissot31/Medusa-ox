@@ -108,7 +108,7 @@ const PROTOCOLS: ProtocolRow[] = [
   },
   {
     name: 'Train & wagons',
-    tech: 'Métronome 500 ms · wagon 2048 o AES-GCM · ensureDecoyTrafficStarted',
+    tech: 'Métronome 500 ms · wagon 2048 o AES-GCM · vault ensureDecoy + WS startTransport',
     plain:
       'Dès le coffre ouvert, un train part toutes les 500 ms : vrai message ou bourrage. Uniformise les tailles. Clé wagon par défaut = SHA-256 d’un label public (partagée avec ce relais). N’empêche pas la corrélation de timing.',
     noteCurrent: 'Actif — battements sur Profil',

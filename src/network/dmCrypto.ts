@@ -11,10 +11,15 @@ export async function encryptDmPayload(
   const nonce = randomBytes(12);
   const aes = gcm(rootKey, nonce);
   const ciphertext = aes.encrypt(plaintext);
-  return {
-    ciphertextHex: bytesToHex(ciphertext),
-    nonceHex: bytesToHex(nonce),
-  };
+  try {
+    return {
+      ciphertextHex: bytesToHex(ciphertext),
+      nonceHex: bytesToHex(nonce),
+    };
+  } finally {
+    wipeBytes(ciphertext);
+    wipeBytes(nonce);
+  }
 }
 
 export function decryptDmPayload(

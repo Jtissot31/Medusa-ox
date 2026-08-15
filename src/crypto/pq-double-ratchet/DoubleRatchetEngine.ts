@@ -336,19 +336,24 @@ export function encryptMessage(
     setChainKeyHex(state, 'send', bytesToHex(nextChainKey));
     wipeBytes(nextChainKey);
 
-    return {
-      v: PQ_RATCHET_WIRE_VERSION,
-      kind: 'message',
-      conversationId: state.conversationId,
-      n,
-      pn,
-      header: encodedHeader,
-      body: {
-        cipher: state.cipher,
-        nonceHex: bytesToHex(nonce),
-        ciphertextHex: bytesToHex(ciphertext),
-      },
-    };
+    try {
+      return {
+        v: PQ_RATCHET_WIRE_VERSION,
+        kind: 'message',
+        conversationId: state.conversationId,
+        n,
+        pn,
+        header: encodedHeader,
+        body: {
+          cipher: state.cipher,
+          nonceHex: bytesToHex(nonce),
+          ciphertextHex: bytesToHex(ciphertext),
+        },
+      };
+    } finally {
+      wipeBytes(ciphertext);
+      wipeBytes(nonce);
+    }
   } finally {
     wipeBytes(chainKey);
   }
@@ -446,9 +451,14 @@ export async function encryptPqRatchetDm(
   state: RatchetState,
   text: string,
 ): Promise<PqRatchetEnvelope> {
-  const wire = encryptMessage(state, utf8(text));
-  await persistRatchetState(state);
-  return wrapPqRatchetPayload(wire);
+  const plaintext = utf8(text);
+  try {
+    const wire = encryptMessage(state, plaintext);
+    await persistRatchetState(state);
+    return wrapPqRatchetPayload(wire);
+  } finally {
+    wipeBytes(plaintext);
+  }
 }
 
 export async function decryptPqRatchetDm(

@@ -10,7 +10,7 @@ Périmètre : messages privés 1-1 (DM). Les groupes (Sender Keys) sont mentionn
 - Pas de protocole Signal (pas de X3DH / prekeys dans ce chemin).
 - Pas de Tor Browser ; le WebSocket DM n’ouvre **pas** de tunnel SOCKS5.
 - Pas d’API `mlock` / Secure Enclave pour isoler le texte du message.
-- Pas de purge RAM sécurisée du plaintext à la fermeture de l’écran de chat.
+- Les strings JS (Hermes) ne peuvent pas être effacées de façon cryptographique du GC ; le code fait un *best-effort* (`wipeBytes` sur `Uint8Array`, clear d’état UI).
 
 ---
 
@@ -171,7 +171,7 @@ Ordre dans `ingestDeliveryBlobsUnlocked` (DM) :
 
 3. Persist : `msgRepo.insertMessage({ body, … })` — plaintext en SQLCipher **ou** mémoire (`src/messages/repository.ts`).
 
-4. Accusé : `sendDeliveryAck` chiffre un petit JSON `delivery_ack` avec **classic** `encryptDmPayload(root, …)` (pas le ratchet PQ).
+4. Accusé : `sendDeliveryAck` — sur **DM**, préfère le ratchet PQ actif (`prepareOutboundDmCrypto` / `encryptPqRatchetDm`) ; classic `encryptDmPayload` en migration. Sur **groupe**, classic uniquement (pas de session PQ sur l’id groupe).
 
 ---
 
@@ -180,12 +180,13 @@ Ordre dans `ingestDeliveryBlobsUnlocked` (DM) :
 | Aspect | Réalité code |
 |--------|----------------|
 | Affichage | `ConversationDetailScreen` liste `m.body` via `messageBodyForDisplay` → `TgMessageBubble` → `HoldToRevealMessage` |
-| Hold-to-reveal | Overlay / animation Reanimated (`revealProgress` 0→1). **Masque UI uniquement** — le plaintext reste dans le modèle `ChatMessage.body` et en base |
-| Fermeture écran | `setDraft('')` après envoi seulement. **Aucun** `wipeBytes` / clear sécurisé des messages affichés au unmount |
+| Hold-to-reveal | Overlay / animation Reanimated (`revealProgress` 0→1). **Masque UI uniquement** — le plaintext reste dans le modèle `ChatMessage.body` et en base **tant que l’écran est au premier plan** |
+| Fermeture / arrière-plan | `purgeSensitiveUiState` : `setDraft('')`, remask reveal, `setMessages([])` au **unmount** et sur `AppState` `background` / `inactive`. Au retour `active`, `reload()` restaure l’historique depuis le dépôt. **Limitation** : les strings JS déjà allouées ne sont pas wipeables du GC Hermes |
 | Éphémère | `eraseAt` + `purgeExpired` / timer UI — suppression logique de lignes, **pas** wipe RAM OS |
 | `wipeState` ratchet | Existe pour zéroïser l’état crypto (EmergencyWipe / erreurs sync) — **pas** appelé à la fermeture du chat pour le texte |
+| Transit crypto | Buffers `Uint8Array` plaintext / clés d’époque wipe via `wipeBytes` après encrypt/decrypt sur les chemins DM / ack / groupe |
 
-**Verdict Étape 4 :** purge mémoire sécurisée du plaintext à la fermeture d’affichage — **non implémentée dans le code actuel**.
+**Verdict Étape 4 :** purge d’état UI (draft + buffers messages affichés) à la fermeture / arrière-plan — **implémentée** ; wipe OS-grade des strings JS — **impossible / non revendiqué**.
 
 ---
 
@@ -233,6 +234,8 @@ Fonctions / primitives tierces effectivement importées sur le chemin message (e
          ├─ tryDecryptInboundPqDm
          └─ sinon decryptDmWithKeyring
     → insertMessage(body clair) → HoldToReveal (masque UI)
+    → unmount / AppState background: purgeSensitiveUiState (draft + messages UI)
+    → delivery_ack: PQ ratchet si session, sinon classic migrate
 ```
 
 ---
@@ -243,7 +246,6 @@ Fonctions / primitives tierces effectivement importées sur le chemin message (e
 2. Tor SOCKS non utilisé pour le WebSocket d’envoi/réception DM.
 3. Les 3 hops oignon sont simulés dans un seul process — pas de multi-nœud réel.
 4. `onion_forward` contourne Train & wagons.
-5. Pas de wipe sécurisé du texte à la fermeture d’écran.
+5. Purge UI à unmount/background : clear d’état React + remask — **pas** wipe GC des strings Hermes.
 6. `wipeBytes` best-effort sur buffers ; strings / GC Hermes non couverts.
-7. Delivery ack reste en classic `dmCrypto`, même si la session DM est en PQ ratchet.
-8. Clé wagon défaut = SHA-256 d’un label public (si Train activé pour d’autres frames).
+7. Clé wagon défaut = SHA-256 d’un label public (si Train activé pour d’autres frames).

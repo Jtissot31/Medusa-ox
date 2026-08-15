@@ -199,28 +199,82 @@ async function sendDeliveryAck(
     return;
   }
 
-  const ackPayload = utf8(
-    JSON.stringify({ t: 'delivery_ack', messageId: ackMessageId }),
-  );
+  // Prefer active PQ ratchet on DMs (same pattern as sendConversationMessage);
+  // classic dmCrypto for migration or group acks (no PQ session on group ids).
+  const ackText = JSON.stringify({ t: 'delivery_ack', messageId: ackMessageId });
+  const ackPayload = utf8(ackText);
   const now = Date.now();
 
-  const root = deriveDmRootKey(
-    identity.x25519SecretKey,
-    senderMember.x25519PublicKeyHex,
-    conversation.id,
-  );
   try {
-    const sealed = await encryptDmPayload(root, ackPayload);
-    const envelope: SealedMessageEnvelope = {
-      v: 1,
-      conversationId: conversation.id,
-      senderFingerprint: identity.fingerprint,
-      kind: 'delivery_ack',
-      messageId: ackMessageId,
-      ciphertextHex: sealed.ciphertextHex,
-      nonceHex: sealed.nonceHex,
-      createdAt: now,
-    };
+    let envelope: SealedMessageEnvelope | null = null;
+
+    if (conversation.kind === 'dm') {
+      const pqPrepared = await prepareOutboundDmCrypto({
+        conversationId: conversation.id,
+        localFingerprint: identity.fingerprint,
+        peerFingerprint: senderMember.fingerprint,
+        text: ackText,
+      });
+
+      if (pqPrepared.mode === 'pq-ratchet' && pqPrepared.pqRatchet) {
+        envelope = {
+          v: 1,
+          conversationId: conversation.id,
+          senderFingerprint: identity.fingerprint,
+          kind: 'delivery_ack',
+          messageId: ackMessageId,
+          ciphertextHex: PQ_RATCHET_PLACEHOLDER_CIPHER,
+          nonceHex: PQ_RATCHET_PLACEHOLDER_NONCE,
+          createdAt: now,
+          pqRatchet: pqPrepared.pqRatchet,
+          pqSessionInit: pqPrepared.pqSessionInit,
+        };
+      } else {
+        const root = deriveDmRootKey(
+          identity.x25519SecretKey,
+          senderMember.x25519PublicKeyHex,
+          conversation.id,
+        );
+        try {
+          const sealed = await encryptDmPayload(root, ackPayload);
+          envelope = {
+            v: 1,
+            conversationId: conversation.id,
+            senderFingerprint: identity.fingerprint,
+            kind: 'delivery_ack',
+            messageId: ackMessageId,
+            ciphertextHex: sealed.ciphertextHex,
+            nonceHex: sealed.nonceHex,
+            createdAt: now,
+            pqSessionInit: pqPrepared.pqSessionInit,
+          };
+        } finally {
+          wipeKey(root);
+        }
+      }
+    } else {
+      const root = deriveDmRootKey(
+        identity.x25519SecretKey,
+        senderMember.x25519PublicKeyHex,
+        conversation.id,
+      );
+      try {
+        const sealed = await encryptDmPayload(root, ackPayload);
+        envelope = {
+          v: 1,
+          conversationId: conversation.id,
+          senderFingerprint: identity.fingerprint,
+          kind: 'delivery_ack',
+          messageId: ackMessageId,
+          ciphertextHex: sealed.ciphertextHex,
+          nonceHex: sealed.nonceHex,
+          createdAt: now,
+        };
+      } finally {
+        wipeKey(root);
+      }
+    }
+
     const cell = await wrapOnionPacket(
       circuit,
       senderMember.fingerprint,
@@ -228,7 +282,7 @@ async function sendDeliveryAck(
     );
     client.sendOnion(cell);
   } finally {
-    wipeKey(root);
+    wipeBytes(ackPayload);
   }
 }
 
@@ -255,33 +309,55 @@ async function ingestDeliveryAck(
       (m) => m.fingerprint === envelope.senderFingerprint,
     );
     if (peer) {
-      const root = deriveDmRootKey(
-        identity.x25519SecretKey,
-        peer.x25519PublicKeyHex,
-        envelope.conversationId,
-      );
       try {
-        const pt = decryptDmPayload(
-          root,
-          envelope.ciphertextHex,
-          envelope.nonceHex,
-        );
-        const parsed = JSON.parse(new TextDecoder().decode(pt)) as {
-          t?: string;
-          messageId?: string;
-        };
+        let ackBody: string | null = null;
+        // PQ decrypt only when the ack carries a ratchet envelope (DM sessions).
+        if (envelopeHasPqRatchet(envelope)) {
+          ackBody = await tryDecryptInboundPqDm({
+            conversationId: envelope.conversationId,
+            localFingerprint: identity.fingerprint,
+            peerFingerprint: peer.fingerprint,
+            pqRatchet: envelope.pqRatchet,
+            pqSessionInit: envelope.pqSessionInit,
+          });
+        } else {
+          const root = deriveDmRootKey(
+            identity.x25519SecretKey,
+            peer.x25519PublicKeyHex,
+            envelope.conversationId,
+          );
+          try {
+            const pt = decryptDmPayload(
+              root,
+              envelope.ciphertextHex,
+              envelope.nonceHex,
+            );
+            try {
+              ackBody = new TextDecoder().decode(pt);
+            } finally {
+              wipeBytes(pt);
+            }
+          } finally {
+            wipeKey(root);
+          }
+        }
+
+        const parsed = ackBody
+          ? (JSON.parse(ackBody) as { t?: string; messageId?: string })
+          : null;
         if (
-          parsed.t === 'delivery_ack' &&
+          parsed?.t === 'delivery_ack' &&
           typeof parsed.messageId === 'string' &&
           parsed.messageId === envelope.messageId
         ) {
+          await msgRepo.markDeliveryStatus(envelope.messageId, 'delivered');
+        } else {
+          // Envelope id is authoritative when body verify is inconclusive.
           await msgRepo.markDeliveryStatus(envelope.messageId, 'delivered');
         }
       } catch {
         // Fall back to envelope messageId when ciphertext verification fails.
         await msgRepo.markDeliveryStatus(envelope.messageId, 'delivered');
-      } finally {
-        wipeKey(root);
       }
       return true;
     }
@@ -496,170 +572,174 @@ export async function sendConversationMessage(
   }
 
   const plaintext = utf8(text);
-  const now = Date.now();
-  const messageId = randomMessageId();
-  const timerSec = conversation.ephemeralTimerSec;
-  const outboundEraseAt =
-    timerSec == null || timerSec <= 0 ? null : now + timerSec * 1000;
-  const silentControl = isKeyEpochControlMessage(text);
+  try {
+    const now = Date.now();
+    const messageId = randomMessageId();
+    const timerSec = conversation.ephemeralTimerSec;
+    const outboundEraseAt =
+      timerSec == null || timerSec <= 0 ? null : now + timerSec * 1000;
+    const silentControl = isKeyEpochControlMessage(text);
 
-  const pendingMessage = silentControl
-    ? null
-    : await msgRepo.insertMessage({
-        id: messageId,
-        conversationId,
-        senderFingerprint: identity.fingerprint,
-        body: text,
-        createdAt: now,
-        direction: 'outbound',
-        readAt: null,
-        eraseAt: outboundEraseAt,
-        deliveryStatus: 'pending',
-      });
-
-  if (conversation.kind === 'dm') {
-    const peer = peers[0]!;
-    const root = deriveDmRootKey(
-      identity.x25519SecretKey,
-      peer.x25519PublicKeyHex,
-      conversationId,
-    );
-    const senderKeys = publicKeysHex(identity);
-    try {
-      const pqPrepared = await prepareOutboundDmCrypto({
-        conversationId,
-        localFingerprint: identity.fingerprint,
-        peerFingerprint: peer.fingerprint,
-        text,
-      });
-
-      let envelope: SealedMessageEnvelope;
-      if (pqPrepared.mode === 'pq-ratchet' && pqPrepared.pqRatchet) {
-        envelope = {
-          v: 1,
+    const pendingMessage = silentControl
+      ? null
+      : await msgRepo.insertMessage({
+          id: messageId,
           conversationId,
           senderFingerprint: identity.fingerprint,
-          kind: 'dm',
-          messageId,
+          body: text,
           createdAt: now,
-          ciphertextHex: PQ_RATCHET_PLACEHOLDER_CIPHER,
-          nonceHex: PQ_RATCHET_PLACEHOLDER_NONCE,
-          pqRatchet: pqPrepared.pqRatchet,
-          pqSessionInit: pqPrepared.pqSessionInit,
-          senderPublicKeys: {
-            ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
-            x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
-            pqX25519PublicKeyHex: pqPrepared.pqSessionInit.x25519PublicKeyHex,
-            mlKemPublicKeyHex: pqPrepared.pqSessionInit.mlKemPublicKeyHex,
-          },
-        };
-      } else {
-        // Migration: classic dmCrypto body + advertise PQ session_init.
-        const sealed = await encryptDmForSend(root, plaintext);
-        envelope = {
-          v: 1,
-          conversationId,
-          senderFingerprint: identity.fingerprint,
-          kind: 'dm',
-          messageId,
-          createdAt: now,
-          ciphertextHex: sealed.ciphertextHex,
-          nonceHex: sealed.nonceHex,
-          keyEpoch: sealed.keyEpoch > 0 ? sealed.keyEpoch : undefined,
-          pqSessionInit: pqPrepared.pqSessionInit,
-          senderPublicKeys: {
-            ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
-            x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
-            pqX25519PublicKeyHex: pqPrepared.pqSessionInit.x25519PublicKeyHex,
-            mlKemPublicKeyHex: pqPrepared.pqSessionInit.mlKemPublicKeyHex,
-          },
-        };
-      }
+          direction: 'outbound',
+          readAt: null,
+          eraseAt: outboundEraseAt,
+          deliveryStatus: 'pending',
+        });
 
-      const cell = await wrapOnionPacket(circuit, peer.fingerprint, envelope);
+    if (conversation.kind === 'dm') {
+      const peer = peers[0]!;
+      const root = deriveDmRootKey(
+        identity.x25519SecretKey,
+        peer.x25519PublicKeyHex,
+        conversationId,
+      );
+      const senderKeys = publicKeysHex(identity);
       try {
-        await client.sendOnionAwaitAck(cell);
-      } catch (e) {
-        if (pendingMessage) {
-          await msgRepo.deleteMessage(messageId);
-        }
-        throw e instanceof Error
-          ? e
-          : new Error(
-              'WebSocket relais non connecté. Lancez npm run relay:start.',
-            );
-      }
+        const pqPrepared = await prepareOutboundDmCrypto({
+          conversationId,
+          localFingerprint: identity.fingerprint,
+          peerFingerprint: peer.fingerprint,
+          text,
+        });
 
-      if (!pendingMessage) {
-        return {
-          message: {
-            id: messageId,
+        let envelope: SealedMessageEnvelope;
+        if (pqPrepared.mode === 'pq-ratchet' && pqPrepared.pqRatchet) {
+          envelope = {
+            v: 1,
             conversationId,
             senderFingerprint: identity.fingerprint,
-            body: text,
+            kind: 'dm',
+            messageId,
             createdAt: now,
-            direction: 'outbound' as const,
-            readAt: null,
-            eraseAt: null,
-            deliveryStatus: 'sent' as const,
-          },
+            ciphertextHex: PQ_RATCHET_PLACEHOLDER_CIPHER,
+            nonceHex: PQ_RATCHET_PLACEHOLDER_NONCE,
+            pqRatchet: pqPrepared.pqRatchet,
+            pqSessionInit: pqPrepared.pqSessionInit,
+            senderPublicKeys: {
+              ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
+              x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
+              pqX25519PublicKeyHex: pqPrepared.pqSessionInit.x25519PublicKeyHex,
+              mlKemPublicKeyHex: pqPrepared.pqSessionInit.mlKemPublicKeyHex,
+            },
+          };
+        } else {
+          // Migration: classic dmCrypto body + advertise PQ session_init.
+          const sealed = await encryptDmForSend(root, plaintext);
+          envelope = {
+            v: 1,
+            conversationId,
+            senderFingerprint: identity.fingerprint,
+            kind: 'dm',
+            messageId,
+            createdAt: now,
+            ciphertextHex: sealed.ciphertextHex,
+            nonceHex: sealed.nonceHex,
+            keyEpoch: sealed.keyEpoch > 0 ? sealed.keyEpoch : undefined,
+            pqSessionInit: pqPrepared.pqSessionInit,
+            senderPublicKeys: {
+              ed25519PublicKeyHex: senderKeys.ed25519PublicKeyHex,
+              x25519PublicKeyHex: senderKeys.x25519PublicKeyHex,
+              pqX25519PublicKeyHex: pqPrepared.pqSessionInit.x25519PublicKeyHex,
+              mlKemPublicKeyHex: pqPrepared.pqSessionInit.mlKemPublicKeyHex,
+            },
+          };
+        }
+
+        const cell = await wrapOnionPacket(circuit, peer.fingerprint, envelope);
+        try {
+          await client.sendOnionAwaitAck(cell);
+        } catch (e) {
+          if (pendingMessage) {
+            await msgRepo.deleteMessage(messageId);
+          }
+          throw e instanceof Error
+            ? e
+            : new Error(
+                'WebSocket relais non connecté. Lancez npm run relay:start.',
+              );
+        }
+
+        if (!pendingMessage) {
+          return {
+            message: {
+              id: messageId,
+              conversationId,
+              senderFingerprint: identity.fingerprint,
+              body: text,
+              createdAt: now,
+              direction: 'outbound' as const,
+              readAt: null,
+              eraseAt: null,
+              deliveryStatus: 'sent' as const,
+            },
+            hops: [circuit.entry.id, circuit.middle.id, circuit.exit.id],
+          };
+        }
+
+        const message =
+          (await msgRepo.markDeliveryStatus(messageId, 'sent')) ?? pendingMessage;
+        return {
+          message: { ...message, deliveryStatus: 'sent' as const },
           hops: [circuit.entry.id, circuit.middle.id, circuit.exit.id],
         };
+      } finally {
+        wipeKey(root);
       }
-
-      const message =
-        (await msgRepo.markDeliveryStatus(messageId, 'sent')) ?? pendingMessage;
-      return {
-        message: { ...message, deliveryStatus: 'sent' as const },
-        hops: [circuit.entry.id, circuit.middle.id, circuit.exit.id],
-      };
-    } finally {
-      wipeKey(root);
     }
-  }
 
-  // Group: encrypt once with Sender Key, deliver same envelope to each peer via onion.
-  if (!pendingMessage) {
-    throw new Error('Message de contrôle silencieux réservé aux DM.');
-  }
-  const sk = await convRepo.getSenderKey(conversationId, identity.fingerprint);
-  if (!sk) {
-    await msgRepo.deleteMessage(messageId);
-    throw new Error('Sender Key locale manquante pour ce groupe.');
-  }
-  const encrypted = encryptWithSenderKey(sk, plaintext);
-  await convRepo.upsertSenderKey(encrypted.nextRecord);
-
-  const envelope: SealedMessageEnvelope = {
-    v: 1,
-    conversationId,
-    senderFingerprint: identity.fingerprint,
-    kind: 'group',
-    messageId,
-    ciphertextHex: encrypted.ciphertextHex,
-    nonceHex: encrypted.nonceHex,
-    messageNumber: encrypted.messageNumber,
-    createdAt: now,
-  };
-
-  for (const peer of peers) {
-    const cell = await wrapOnionPacket(circuit, peer.fingerprint, envelope);
-    const ok = client.sendOnion(cell);
-    if (!ok) {
+    // Group: encrypt once with Sender Key, deliver same envelope to each peer via onion.
+    if (!pendingMessage) {
+      throw new Error('Message de contrôle silencieux réservé aux DM.');
+    }
+    const sk = await convRepo.getSenderKey(conversationId, identity.fingerprint);
+    if (!sk) {
       await msgRepo.deleteMessage(messageId);
-      throw new Error(
-        'WebSocket relais non connecté. Lancez npm run relay:start.',
-      );
+      throw new Error('Sender Key locale manquante pour ce groupe.');
     }
+    const encrypted = encryptWithSenderKey(sk, plaintext);
+    await convRepo.upsertSenderKey(encrypted.nextRecord);
+
+    const envelope: SealedMessageEnvelope = {
+      v: 1,
+      conversationId,
+      senderFingerprint: identity.fingerprint,
+      kind: 'group',
+      messageId,
+      ciphertextHex: encrypted.ciphertextHex,
+      nonceHex: encrypted.nonceHex,
+      messageNumber: encrypted.messageNumber,
+      createdAt: now,
+    };
+
+    for (const peer of peers) {
+      const cell = await wrapOnionPacket(circuit, peer.fingerprint, envelope);
+      const ok = client.sendOnion(cell);
+      if (!ok) {
+        await msgRepo.deleteMessage(messageId);
+        throw new Error(
+          'WebSocket relais non connecté. Lancez npm run relay:start.',
+        );
+      }
+    }
+
+    const message =
+      (await msgRepo.markDeliveryStatus(messageId, 'sent')) ?? pendingMessage;
+
+    return {
+      message: { ...message, deliveryStatus: 'sent' as const },
+      hops: [circuit.entry.id, circuit.middle.id, circuit.exit.id],
+    };
+  } finally {
+    wipeBytes(plaintext);
   }
-
-  const message =
-    (await msgRepo.markDeliveryStatus(messageId, 'sent')) ?? pendingMessage;
-
-  return {
-    message: { ...message, deliveryStatus: 'sent' as const },
-    hops: [circuit.entry.id, circuit.middle.id, circuit.exit.id],
-  };
 }
 
 /** Decrypt inbound sealed blobs and persist plaintext locally. */
@@ -809,7 +889,11 @@ async function ingestDeliveryBlobsUnlocked(
                 envelope.nonceHex,
                 candidates,
               );
-              body = new TextDecoder().decode(pt);
+              try {
+                body = new TextDecoder().decode(pt);
+              } finally {
+                wipeBytes(pt);
+              }
             } finally {
               wipeKey(root);
             }
@@ -851,7 +935,11 @@ async function ingestDeliveryBlobsUnlocked(
           envelope.messageNumber,
         );
         await convRepo.upsertSenderKey(nextRecord);
-        body = new TextDecoder().decode(plaintext);
+        try {
+          body = new TextDecoder().decode(plaintext);
+        } finally {
+          wipeBytes(plaintext);
+        }
       }
 
       // Silent session-key epoch announce — keep out of the chat timeline.

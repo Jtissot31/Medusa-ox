@@ -205,6 +205,18 @@ export function ConversationDetailScreen({
     dismissSecureKeyboard();
   }, [dismissSecureKeyboard, revealProgress, revealedMessageId]);
 
+  /**
+   * Best-effort RAM hygiene for the chat viewport.
+   * JS/Hermes strings (draft, ChatMessage.body) cannot be securely wiped from GC —
+   * we still clear React state and remask reveal so copies stop being reachable from UI.
+   */
+  const purgeSensitiveUiState = useCallback(() => {
+    setDraft('');
+    remaskViewportReveal(revealProgress, revealedMessageId);
+    setMessages([]);
+    dismissSecureKeyboard();
+  }, [dismissSecureKeyboard, revealProgress, revealedMessageId]);
+
   const handleScroll = useCallback(
     (event: NativeSyntheticEvent<NativeScrollEvent>) => {
       const { contentOffset, layoutMeasurement, contentSize } = event.nativeEvent;
@@ -321,9 +333,14 @@ export function ConversationDetailScreen({
       return;
     }
     const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'background' || next === 'inactive') {
+        purgeSensitiveUiState();
+        return;
+      }
       if (next !== 'active') {
         return;
       }
+      void reload();
       void ensureCircuitAndConnect(identity).catch(() => {
         /* relay listener surfaces errors */
       });
@@ -336,7 +353,13 @@ export function ConversationDetailScreen({
       }
     });
     return () => sub.remove();
-  }, [identity]);
+  }, [identity, purgeSensitiveUiState, reload]);
+
+  useEffect(() => {
+    return () => {
+      purgeSensitiveUiState();
+    };
+  }, [purgeSensitiveUiState]);
 
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 500);

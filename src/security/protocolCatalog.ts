@@ -71,7 +71,7 @@ export const PROTOCOL_DETAILS: Record<ProtocolId, ProtocolDetail> = {
     title: 'Train & wagons',
     status: 'Actif dès le coffre ouvert (500 ms · battements)',
     whatItDoes:
-      'Dès l’ouverture du coffre (ensureDecoyTrafficStarted) : métronome 500 ms, wagons de 2048 octets AES-GCM. Vrai payload ou padding aléatoire pour que les paquets se ressemblent. Le compteur de battements s’affiche sur Profil. Arrière-plan ~45 s puis ralentissement / suspension.',
+      'Dès l’ouverture du coffre (ConversationsHub → ensureDecoyTrafficStarted) : métronome 500 ms, wagons de 2048 octets AES-GCM. Le relais WS rebranche aussi le sink à onopen (startTransport, idempotent). Vrai payload ou padding aléatoire. Compteur de battements sur Profil. Arrière-plan ~45 s puis ralentissement / suspension.',
     platformLimits:
       'Identique en JS sur toutes les plateformes. AppState ralentit ou suspend le train en arrière-plan. Wagons factices = données aléatoires inertes.',
     limitations: [

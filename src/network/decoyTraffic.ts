@@ -1,9 +1,12 @@
 /**
- * Train & Wagons decoy traffic — start the metronome as soon as the vault is open.
+ * Train & Wagons decoy traffic — start the metronome when the vault opens.
+ *
+ * Called from ConversationsHub after identity load. RelayWebSocketClient also
+ * calls the same startTransport wiring on WS `onopen` (idempotent).
  *
  * Wagons are packed on every beat (500 ms foreground / 45 s background).
  * Real payloads dequeue first; an empty queue yields a 2048-byte dummy wagon.
- * Delivery goes through the relay WebSocket when connected; beats are counted either way.
+ * Delivery goes through the relay WebSocket when connected; beats drop offline.
  */
 import { getObfuscatedTransport } from './ObfuscatedTransport';
 import { getRelayClient } from './websocket';

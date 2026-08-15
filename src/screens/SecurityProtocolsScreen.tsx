@@ -231,7 +231,7 @@ const PROTOCOLS: ProtocolItem[] = [
     icon: Route,
     current: {
       plain:
-        'Dès l’ouverture du coffre (ensureDecoyTrafficStarted) : métronome 500 ms, wagons de 2048 octets AES-GCM. Vrai payload ou padding aléatoire. Le compteur de battements s’affiche sur Profil. Arrière-plan ~45 s. Ça uniformise les tailles — ça n’empêche pas la corrélation de timing.',
+        'Dès l’ouverture du coffre (ConversationsHub → ensureDecoyTrafficStarted) : métronome 500 ms, wagons de 2048 octets AES-GCM. Le WS rebranche aussi à onopen (startTransport). Vrai payload ou padding aléatoire. Compteur sur Profil. Arrière-plan ~45 s. Uniformise les tailles — pas la corrélation de timing.',
       etat: 'Actif dès le coffre ouvert (500 ms · battements)',
     },
     native: {

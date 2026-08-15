@@ -1,3 +1,13 @@
+/**
+ * Local message history.
+ *
+ * Native (prebuild): `backend: 'sqlcipher'` via `initSqlMessageRepository(db)` after
+ * `openEncryptedDb()` / PRAGMA key — see `src/storage/sqlcipher.ts`.
+ * Web / Expo Go: `backend: 'memory'` only (SQLCipher refused — no plaintext SQLite file).
+ *
+ * Bodies are stored as DB TEXT / Map strings for UX; never write message body to
+ * temp logs or FileSystem caches from this layer.
+ */
 import type * as SQLite from 'expo-sqlite';
 
 import { migrateMessageSchema } from '../storage/messageSchema';

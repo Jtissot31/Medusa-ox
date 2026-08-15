@@ -8,7 +8,7 @@
 
 **Branche unique :** `main` uniquement. Ne pas créer/pousser `master`.
 
-**Docs rapides :** **[Parcours E2E d’un message (crypto)](docs/MESSAGE_E2E_CRYPTO_PATH.md)** — trace live saisie → chiffrement → oignon → WS → decrypt → UI.
+**Docs rapides :** **[Parcours E2E d’un message (crypto)](docs/MESSAGE_E2E_CRYPTO_PATH.md)** — trace live saisie → chiffrement → oignon → WS → decrypt → UI. · **[Audit tests / protocoles / deps](docs/PROTOCOL_AND_DEPS_VERIFICATION.md)** — ce qui a été testé, comment, résultats.
 
 ---
 
@@ -18,27 +18,35 @@
 
 ---
 
+## Audit tests, protocoles et dépendances
+
+**→ [docs/PROTOCOL_AND_DEPS_VERIFICATION.md](docs/PROTOCOL_AND_DEPS_VERIFICATION.md)** — inventaire des checks exécutés (commandes, suites, smoke, typecheck, audit code), compteurs pass/fail/skip, matrice protocoles, libs crypto (Expo SDK 54).
+
+---
+
 ## Table of contents
 
 1. [Parcours E2E d’un message (crypto)](#parcours-e2e-dun-message-crypto)
-2. [What it is](#what-it-is)
-3. [Features](#features)
-4. [Protocol stack](#protocol-stack)
-5. [OX- alias & blind index](#ox--alias--blind-index)
-6. [Double ratchet / PQ hybrid](#double-ratchet--pq-hybrid)
-7. [Onion vs Tor](#onion-vs-tor)
-8. [Train & wagons](#train--wagons)
-9. [Messaging, media, friends, calls](#messaging-media-friends-calls)
-10. [Leurre / duress / deniability](#leurre--duress--deniability)
-11. [Relay (Fastify)](#relay-fastify)
-12. [What it is NOT](#what-it-is-not)
-13. [Web vs Expo Go vs Native](#web-vs-expo-go-vs-native)
-14. [Quick start](#quick-start)
-15. [État actuel (août 2026)](#état-actuel-août-2026)
-16. [Documentation](#documentation)
+2. [Audit tests, protocoles et dépendances](#audit-tests-protocoles-et-dépendances)
+3. [What it is](#what-it-is)
+4. [Features](#features)
+5. [Protocol stack](#protocol-stack)
+6. [OX- alias & blind index](#ox--alias--blind-index)
+7. [Double ratchet / PQ hybrid](#double-ratchet--pq-hybrid)
+8. [Onion vs Tor](#onion-vs-tor)
+9. [Train & wagons](#train--wagons)
+10. [Messaging, media, friends, calls](#messaging-media-friends-calls)
+11. [Leurre / duress / deniability](#leurre--duress--deniability)
+12. [Relay (Fastify)](#relay-fastify)
+13. [What it is NOT](#what-it-is-not)
+14. [Web vs Expo Go vs Native](#web-vs-expo-go-vs-native)
+15. [Quick start](#quick-start)
+16. [État actuel (août 2026)](#état-actuel-août-2026)
+17. [Documentation](#documentation)
     - **[Parcours E2E d’un message (crypto)](#parcours-e2e-crypto)** → [`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md)
-17. [Project layout](#project-layout)
-18. [Analyse approfondie (audit code live)](#analyse-approfondie-audit-code-live)
+    - **[Audit tests / protocoles / deps](#audit-protocoles-deps)** → [`docs/PROTOCOL_AND_DEPS_VERIFICATION.md`](docs/PROTOCOL_AND_DEPS_VERIFICATION.md)
+18. [Project layout](#project-layout)
+19. [Analyse approfondie (audit code live)](#analyse-approfondie-audit-code-live)
 
 ---
 
@@ -375,6 +383,7 @@ Mises à jour importantes présentes dans ce dépôt (code + docs), pas du marke
 |-------|-----------------|
 | **DM E2E** | Double Ratchet hybride PQ (X25519 + ML-KEM-768) = chemin live via `messaging.ts` → `pqDmSession` ; `dmCrypto` = repli migration |
 | **Doc crypto DM** | Nouveau [`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md) — trace saisie → chiffrement → oignon → WS → decrypt → UI |
+| **Audit tests / protocoles** | [`docs/PROTOCOL_AND_DEPS_VERIFICATION.md`](docs/PROTOCOL_AND_DEPS_VERIFICATION.md) — 61/61 unit + typecheck + smoke oignon + matrice câblage + libs |
 | **Audit / brief** | [`docs/SECURITY_HARDENING_BRIEF_FOR_AI.md`](docs/SECURITY_HARDENING_BRIEF_FOR_AI.md) aligné (oignon in-process, wipe@5, Ghost Mode drop enqueue, PQ live) |
 | **Protocoles UI** | Catalogues `protocolCatalog` / défenses ; écrans détail + Analyse approfondie honnêtes (≠ Signal / ≠ Tor) |
 | **Relay** | `forward_ack` + retry ping/reconnect ; demandes contact durcies ; Ghost Mode `isAliasMailboxActive` drop enqueue ; note relais stale |
@@ -396,8 +405,16 @@ Inventaire in-app : **Profil → Protocoles** et **Analyse approfondie**. Miroir
 **Start here for the live DM crypto path.**  
 [`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md) — saisie → chiffrement PQ/classic → oignon → WebSocket → decrypt → UI (evidence-based, file/line references).
 
+<a id="audit-protocoles-deps"></a>
+
+### Audit tests, protocoles et dépendances
+
+**What was tested, how, and the results.**  
+[`docs/PROTOCOL_AND_DEPS_VERIFICATION.md`](docs/PROTOCOL_AND_DEPS_VERIFICATION.md) — `npm test` (61/61), typecheck app+relay, smoke oignon, protocol wiring matrix, crypto dependency audit (Expo SDK 54).
+
 | Doc | Purpose |
 |-----|---------|
+| [`docs/PROTOCOL_AND_DEPS_VERIFICATION.md`](docs/PROTOCOL_AND_DEPS_VERIFICATION.md) | Audit exécuté : commandes, suites, smoke, typecheck, matrice protocoles, libs |
 | [`docs/SECURITY_HARDENING_BRIEF_FOR_AI.md`](docs/SECURITY_HARDENING_BRIEF_FOR_AI.md) | Threat model, inventory, gaps, hardening roadmap |
 | [`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md) | Trace E2E DM (saisie → PQ/classic → oignon → WS → decrypt → UI), evidence-based |
 | [`docs/DEV_CLIENT_ANDROID_S25.md`](docs/DEV_CLIENT_ANDROID_S25.md) | Android Studio / JAVA_HOME / Galaxy S25 Ultra |

@@ -1,0 +1,13 @@
+#!/bin/sh
+# Reject pushes to obsolete branch name "master". Default branch is main only.
+while read local_ref local_sha remote_ref remote_sha
+do
+  case "$remote_ref" in
+    refs/heads/master)
+      echo "error: pushing to 'master' is forbidden. Use branch 'main' only." >&2
+      echo "See AGENTS.md / README: Branche unique = main." >&2
+      exit 1
+      ;;
+  esac
+done
+exit 0

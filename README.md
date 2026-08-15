@@ -6,6 +6,8 @@
 
 **Repo:** [github.com/Jtissot31/Medusa-ox](https://github.com/Jtissot31/Medusa-ox)
 
+**Branche unique :** `main` uniquement. Ne pas créer/pousser `master`.
+
 **Docs rapides :** **[Parcours E2E d’un message (crypto)](docs/MESSAGE_E2E_CRYPTO_PATH.md)** — trace live saisie → chiffrement → oignon → WS → decrypt → UI.
 
 ---

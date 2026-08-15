@@ -6,28 +6,37 @@
 
 **Repo:** [github.com/Jtissot31/Medusa-ox](https://github.com/Jtissot31/Medusa-ox)
 
+**Docs rapides :** **[Parcours E2E d’un message (crypto)](docs/MESSAGE_E2E_CRYPTO_PATH.md)** — trace live saisie → chiffrement → oignon → WS → decrypt → UI.
+
+---
+
+## Parcours E2E d’un message (crypto)
+
+**→ [docs/MESSAGE_E2E_CRYPTO_PATH.md](docs/MESSAGE_E2E_CRYPTO_PATH.md)** — chemin crypto DM live (evidence-based, références fichier/ligne).
+
 ---
 
 ## Table of contents
 
-1. [What it is](#what-it-is)
-2. [Features](#features)
-3. [Protocol stack](#protocol-stack)
-4. [OX- alias & blind index](#ox--alias--blind-index)
-5. [Double ratchet / PQ hybrid](#double-ratchet--pq-hybrid)
-6. [Onion vs Tor](#onion-vs-tor)
-7. [Train & wagons](#train--wagons)
-8. [Messaging, media, friends, calls](#messaging-media-friends-calls)
-9. [Leurre / duress / deniability](#leurre--duress--deniability)
-10. [Relay (Fastify)](#relay-fastify)
-11. [What it is NOT](#what-it-is-not)
-12. [Web vs Expo Go vs Native](#web-vs-expo-go-vs-native)
-13. [Quick start](#quick-start)
-14. [État actuel (août 2026)](#état-actuel-août-2026)
-15. [Documentation](#documentation)
+1. [Parcours E2E d’un message (crypto)](#parcours-e2e-dun-message-crypto)
+2. [What it is](#what-it-is)
+3. [Features](#features)
+4. [Protocol stack](#protocol-stack)
+5. [OX- alias & blind index](#ox--alias--blind-index)
+6. [Double ratchet / PQ hybrid](#double-ratchet--pq-hybrid)
+7. [Onion vs Tor](#onion-vs-tor)
+8. [Train & wagons](#train--wagons)
+9. [Messaging, media, friends, calls](#messaging-media-friends-calls)
+10. [Leurre / duress / deniability](#leurre--duress--deniability)
+11. [Relay (Fastify)](#relay-fastify)
+12. [What it is NOT](#what-it-is-not)
+13. [Web vs Expo Go vs Native](#web-vs-expo-go-vs-native)
+14. [Quick start](#quick-start)
+15. [État actuel (août 2026)](#état-actuel-août-2026)
+16. [Documentation](#documentation)
     - **[Parcours E2E d’un message (crypto)](#parcours-e2e-crypto)** → [`docs/MESSAGE_E2E_CRYPTO_PATH.md`](docs/MESSAGE_E2E_CRYPTO_PATH.md)
-16. [Project layout](#project-layout)
-17. [Analyse approfondie (audit code live)](#analyse-approfondie-audit-code-live)
+17. [Project layout](#project-layout)
+18. [Analyse approfondie (audit code live)](#analyse-approfondie-audit-code-live)
 
 ---
 
